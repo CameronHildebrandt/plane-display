@@ -3236,7 +3236,12 @@ String matterPayloadFromOnboardingUrl(const String& onboardingUrl) {
 }
 
 void drawMatterQr() {
-  constexpr uint8_t kQrVersion = 2;
+  // Matter's onboarding payload is longer than a typical URL fragment. A
+  // version-2 grid only has room for 32 bytes at this error correction level;
+  // some valid Matter payloads exceed that and qrcode_initText then writes
+  // past its buffer. Version 5 is still a crisp 37x37 one-pixel QR in the
+  // reserved 64px right half, with ample headroom for every setup code.
+  constexpr uint8_t kQrVersion = 5;
   uint8_t qrBuffer[qrcode_getBufferSize(kQrVersion)];
   QRCode qr;
   const uint16_t black = matrix.color565(0, 0, 0);
