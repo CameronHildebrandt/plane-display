@@ -30,7 +30,7 @@ createServer(async (req, res) => {
   if (requested.includes("..")) { res.writeHead(400); return res.end("Bad request"); }
   try {
     let content = await readFile(new URL(requested, publicDir));
-    const type = { ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8" }[extname(requested)] || "application/octet-stream";
+    const type = { ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8", ".svg": "image/svg+xml" }[extname(requested)] || "application/octet-stream";
     if (requested === "index.html") content = Buffer.from(content.toString().replace("</head>", "<script>window.__LOCAL_DEMO__=true;</script></head>"));
     if (requested === "display.html") content = Buffer.from(content.toString().replace("</head>", `<script>window.__LOCAL_DEMO_KEY__=${JSON.stringify(deviceKey)};</script></head>`));
     res.writeHead(200, { "Content-Type": type, "Cache-Control": "no-store" }); res.end(content);

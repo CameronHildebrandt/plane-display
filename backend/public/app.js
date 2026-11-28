@@ -11,6 +11,8 @@ let planeStatusTimer;
 let toastHideTimer;
 let flightResolveTimer;
 let resolvedFlight = null;
+let sheetTop = null;
+let sheetDrag = null;
 
 const number = name => Number(form.elements[name].value);
 const passkeyBytes = value => {
@@ -49,6 +51,130 @@ function showRadius() {
   const radius = number("radiusKm");
   $("#radiusOut").value = `${radius} km`;
   $("#mapRadius").textContent = `${radius} km radius`;
+}
+
+function sheetBounds() {
+  const topInset = Math.max(8, Number.parseFloat(getComputedStyle(document.documentElement).getPropertyValue("--safe-area-top")) || 8);
+  return { expanded: topInset, mid: Math.round(window.innerHeight * .49), collapsed: Math.max(topInset, window.innerHeight - 78) };
+}
+
+function resizeMapForSheet() {
+  if (!map) return;
+  map.resize();
+}
+
+function setSheetTop(nextTop, { animate = false } = {}) {
+  const sheet = $("#settings");
+  const bounds = sheetBounds();
+  sheetTop = Math.round(Math.min(bounds.collapsed, Math.max(bounds.expanded, nextTop)));
+  sheet.classList.toggle("is-animating", animate);
+  sheet.style.setProperty("--sheet-top", `${sheetTop}px`);
+  requestAnimationFrame(resizeMapForSheet);
+}
+
+function snapSheet() {
+  const bounds = sheetBounds();
+  const targets = [bounds.expanded, bounds.mid, bounds.collapsed];
+  setSheetTop(targets.reduce((nearest, target) => Math.abs(target - sheetTop) < Math.abs(nearest - sheetTop) ? target : nearest), { animate: true });
+}
+
+function installSheetGestures() {
+  const sheet = $("#settings");
+  const handle = sheet.querySelector(".sheet-handle");
+  let touchDrag = null;
+  const dragStart = (target, { requireScrollTop = true } = {}) => {
+    const startedOnHandle = target === handle || handle.contains(target);
+    if (requireScrollTop && !startedOnHandle && sheet.scrollTop > 1) return null;
+    if (!startedOnHandle && target.closest?.("button, input, select, label, a")) return null;
+    return { startY: 0, startTop: sheetTop ?? Math.round(sheet.getBoundingClientRect().top), startedOnHandle, moved: false };
+  };
+  const startDrag = event => {
+    if (sheetDrag) return;
+    // Touch scrolling can cancel Pointer Events before a drag begins. Touch has
+    // a dedicated path below so the sheet can take over at scroll position 0.
+    if (event.pointerType === "touch") return;
+    if (event.pointerType === "mouse" && event.button !== 0) return;
+    const drag = dragStart(event.target);
+    if (!drag) return;
+    sheetDrag = { ...drag, pointerId: event.pointerId, startY: event.clientY };
+    sheet.setPointerCapture?.(event.pointerId);
+    sheet.classList.remove("is-animating");
+  };
+  const moveDrag = event => {
+    if (!sheetDrag || event.pointerId !== sheetDrag.pointerId) return;
+    const delta = event.clientY - sheetDrag.startY;
+    const bounds = sheetBounds();
+    // Once fully expanded, upward swipes scroll the sheet's contents normally.
+    if (sheetDrag.startTop <= bounds.expanded + 1 && delta < 0) return;
+    if (!sheetDrag.startedOnHandle && sheet.scrollTop > 0) return;
+    if (Math.abs(delta) > 3) sheetDrag.moved = true;
+    if (!sheetDrag.moved) return;
+    event.preventDefault();
+    setSheetTop(sheetDrag.startTop + delta);
+  };
+  const endDrag = event => {
+    if (!sheetDrag || event.pointerId !== sheetDrag.pointerId) return;
+    const moved = sheetDrag.moved;
+    sheet.releasePointerCapture?.(event.pointerId);
+    sheetDrag = null;
+    if (moved) snapSheet();
+  };
+  handle.addEventListener("pointerdown", startDrag);
+  sheet.addEventListener("pointerdown", startDrag);
+  sheet.addEventListener("pointermove", moveDrag, { passive: false });
+  sheet.addEventListener("pointerup", endDrag);
+  sheet.addEventListener("pointercancel", endDrag);
+  sheet.addEventListener("touchstart", event => {
+    if (event.touches.length !== 1) return;
+    // Keep this gesture alive even when it starts in a scrolled section. Once
+    // native scrolling reaches the top, the remaining downward motion becomes
+    // a sheet drag rather than requiring the user to lift and start again.
+    const drag = dragStart(event.target, { requireScrollTop: false });
+    if (!drag) return;
+    const startY = event.touches[0].clientY;
+    touchDrag = {
+      ...drag,
+      touchId: event.touches[0].identifier,
+      startY,
+      handoffY: drag.startedOnHandle || sheet.scrollTop <= 1 ? startY : null,
+      handoffTop: drag.startTop,
+    };
+    sheet.classList.remove("is-animating");
+  }, { passive: true });
+  sheet.addEventListener("touchmove", event => {
+    if (!touchDrag) return;
+    const touch = [...event.touches].find(candidate => candidate.identifier === touchDrag.touchId);
+    if (!touch) return;
+    const delta = touch.clientY - touchDrag.startY;
+    // Upward gestures remain normal content scrolling. Downward gestures take
+    // over immediately at the top of the inner scroller.
+    if (delta <= 3) return;
+    if (!touchDrag.handoffY) {
+      if (sheet.scrollTop > 1) return;
+      touchDrag.handoffY = touch.clientY;
+      touchDrag.handoffTop = sheetTop ?? Math.round(sheet.getBoundingClientRect().top);
+    }
+    const handoffDelta = touch.clientY - touchDrag.handoffY;
+    if (handoffDelta <= 3) return;
+    touchDrag.moved = true;
+    event.preventDefault();
+    setSheetTop(touchDrag.handoffTop + handoffDelta);
+  }, { passive: false });
+  const endTouchDrag = () => {
+    if (!touchDrag) return;
+    const moved = touchDrag.moved;
+    touchDrag = null;
+    if (moved) snapSheet();
+  };
+  sheet.addEventListener("touchend", endTouchDrag);
+  sheet.addEventListener("touchcancel", endTouchDrag);
+  sheet.addEventListener("scroll", () => {
+    if (sheet.scrollTop > 0 && sheetTop !== null && sheetTop > sheetBounds().expanded + 1) setSheetTop(sheetBounds().expanded, { animate: true });
+  }, { passive: true });
+  window.addEventListener("resize", () => {
+    const bounds = sheetBounds();
+    setSheetTop(sheetTop === null ? bounds.mid : Math.min(bounds.collapsed, Math.max(bounds.expanded, sheetTop)));
+  });
 }
 
 function showToast(message, kind = "success") {
@@ -267,6 +393,8 @@ async function load() {
   trackedFlightForm.elements.flightDate.min = new Date().toISOString().slice(0, 10);
   if (!trackedFlightForm.elements.flightDate.value) trackedFlightForm.elements.flightDate.value = new Date().toISOString().slice(0, 10);
   showRadius();
+  setSheetTop(sheetBounds().mid);
+  installSheetGestures();
   await loadTrackedFlights();
   requestAnimationFrame(initMap);
 }
