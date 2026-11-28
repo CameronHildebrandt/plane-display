@@ -4059,11 +4059,12 @@ void handleBootButton() {
       applyMatterDisplayState(true, MatterDimmableLight::MAX_BRIGHTNESS);
       Serial.println("BOOT button restored display power and full brightness.");
     }
-    // Matter owns Wi-Fi provisioning. Its station state can become usable
-    // before Arduino's WiFi wrapper catches up, and a commissioned display is
-    // never an offline setup device even during that short transition.
+    // Only a *usable network* makes this an online display. A board can keep
+    // its Matter fabric after the router disappears; that is still an offline
+    // board, and BOOT must continue to flip between the Wi-Fi and Matter
+    // recovery pages rather than leaving it on an empty flight canvas.
     const bool online = WiFi.status() == WL_CONNECTED ||
-                        (matterStarted && (Matter.isWiFiConnected() || Matter.isDeviceCommissioned()));
+                        (matterStarted && Matter.isWiFiConnected());
     // The button is deliberately a two-page navigator. Connected displays
     // switch only between the useful flight and configuration pages; an
     // uncommissioned/offline display switches only between its two ways to
@@ -4529,10 +4530,12 @@ void setup() {
   } else {
     connectWifiAndEnableLocalUpdater();
   }
-  // A commissioned Matter node can be operational before Arduino's station
-  // wrapper reports WL_CONNECTED. Never put an already-paired display back on
-  // its onboarding screen merely because that mirror is briefly behind.
-  if (kMatterRuntimeEnabled && !bootIntoWifiSetupPortal && !Matter.isDeviceCommissioned() &&
+  // The physical offline navigator has two pages: the captive Wi-Fi portal
+  // and the Matter page. Show the latter whenever this boot was selected for
+  // Matter and no real station connection exists, even if an old Matter
+  // fabric remains in NVS. Previously the fabric check skipped this draw and
+  // made the panel appear blank after pressing BOOT from the captive page.
+  if (kMatterRuntimeEnabled && !bootIntoWifiSetupPortal &&
       WiFi.status() != WL_CONNECTED && !Matter.isWiFiConnected()) {
     activePage = DisplayPage::MatterQr;
     drawMatterQr();
