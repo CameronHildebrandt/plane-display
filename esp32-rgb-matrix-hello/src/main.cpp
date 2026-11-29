@@ -11,6 +11,7 @@
 #include <Wire.h>
 #include <Adafruit_SHTC3.h>
 #include <Adafruit_Sensor.h>
+#include <esp_heap_caps.h>
 #include <esp_system.h>
 #include <esp_wifi.h>
 #include <mbedtls/sha256.h>
@@ -66,6 +67,12 @@
 #ifndef LED_PLANE_ENABLE_MATTER
 #define LED_PLANE_ENABLE_MATTER 0
 #endif
+
+// The vendored HUB75 driver asks this before allocating its pixel bitplanes.
+// Pairing is a single static QR screen, so it may use PSRAM; every normal
+// screen continues to use the internal-RAM path that keeps animations fluid.
+bool ledPlaneUsePsramDmaBuffer = false;
+bool led_plane_use_psram_dma_buffer() { return ledPlaneUsePsramDmaBuffer; }
 
 namespace {
 
@@ -160,6 +167,9 @@ bool networkSetupPortalActive = false;
 // On this no-PSRAM board, switching them live can starve the panel task. Keep
 // each commissioning method in its own small boot mode instead.
 bool bootIntoWifiSetupPortal = false;
+// Matter retains BLE commissioning buffers in internal RAM until it has joined
+// Wi-Fi. This boot mode lets only the static pairing QR borrow PSRAM.
+bool bootIntoMatterPairingScreen = true;
 // Matter's factory test setup code is shared by every board built from the
 // same firmware. Give each physical display a stable, private commissioning
 // identity so a home with several Plane Displays cannot pair the wrong one.
@@ -3875,6 +3885,18 @@ void refreshEnvironmentalMeasurements() {
 }
 
 void startMatter() {
+  // Keep the HUB75 DMA framebuffer and its descriptors in fast internal RAM.
+  // This board has 16 MB of PSRAM, so move Matter's ordinary heap allocations
+  // there before its stack creates endpoints, BLE commissioning state, and
+  // transport buffers. Allocations that explicitly require internal/DMA RAM
+  // remain internal; only regular malloc-style allocations are redirected.
+  if (psramFound()) {
+    heap_caps_malloc_extmem_enable(0);
+    Serial.printf("Matter heap redirected to PSRAM (free PSRAM: %lu).\n",
+                  static_cast<unsigned long>(ESP.getFreePsram()));
+  } else {
+    Serial.println("PSRAM unavailable; Matter will use internal heap.");
+  }
   Matter.setVendorName("identi.fly");
   Matter.setProductName("Plane Display");
   Matter.setDeviceName(bootDisplayName);
@@ -3989,12 +4011,17 @@ void runPendingMatterReset() {
   if (kMatterRuntimeEnabled && matterStarted) {
     // ESP-Matter clears only its own NVS namespace and asynchronously restarts
     // the board. Our display identity/configuration namespace is preserved.
+    Preferences preferences;
+    preferences.begin("led-plane", false);
+    preferences.putBool("matter-pairing-mode", true);
+    preferences.end();
     Matter.decommission();
   } else {
     WiFi.disconnect(true, true);
     Preferences preferences;
     preferences.begin("led-plane", false);
     preferences.putBool("wifi-setup-mode", true);
+    preferences.putBool("matter-pairing-mode", true);
     preferences.end();
     delay(120);
     ESP.restart();
@@ -4154,6 +4181,8 @@ void loadDisplayPreferences() {
   matterDisplayEnabled = preferences.getBool("matter-on", true);
   matterBrightness = preferences.getUChar("matter-bright", 255);
   bootIntoWifiSetupPortal = preferences.getBool("wifi-setup-mode", false);
+  bootIntoMatterPairingScreen = preferences.getBool("matter-pairing-mode", true);
+  ledPlaneUsePsramDmaBuffer = !bootIntoWifiSetupPortal && bootIntoMatterPairingScreen;
   const String savedName = preferences.getString("display-name", "PLANE DISPLAY");
   strlcpy(bootDisplayName, savedName.c_str(), sizeof(bootDisplayName));
   uint32_t setupUuid = preferences.getULong("setup-uuid", 0);
@@ -4455,12 +4484,25 @@ void monitorWifiConnectivity() {
         Preferences preferences;
         preferences.begin("led-plane", false);
         preferences.putBool("wifi-setup-mode", false);
+        preferences.putBool("matter-pairing-mode", false);
         preferences.end();
         ESP.restart();
         return;
       }
     }
     wifiOfflineSinceMillis = 0;
+    if (matterStarted && bootIntoMatterPairingScreen) {
+      // Wi-Fi arrived through Matter commissioning. Reboot before normal
+      // rendering, restoring the fast internal HUB75 framebuffer.
+      Preferences preferences;
+      preferences.begin("led-plane", false);
+      preferences.putBool("matter-pairing-mode", false);
+      preferences.end();
+      Serial.println("Matter Wi-Fi connected; restarting into fast display mode.");
+      delay(80);
+      ESP.restart();
+      return;
+    }
     if (matterStarted && !localUpdaterEnabled) {
       synchronizeClock();
       enableLocalUpdater();
