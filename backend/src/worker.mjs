@@ -17,9 +17,12 @@ const MAX_LIVE_POSITION_AGE_SECONDS = 90;
 // The ESP32 abandons a slow refresh after twelve seconds. Leave it a generous
 // margin for TLS and JSON parsing: live positions must win over optional
 // branding/route enrichment whenever an upstream provider is sluggish.
-const PROVIDER_TIMEOUT_MS = 4000;
+// ADSB.lol's point endpoint is usually quick, but can occasionally take more
+// than four seconds from a Worker POP. The display itself allows a 12-second
+// refresh, so leave enough time for a real response before falling back.
+const PROVIDER_TIMEOUT_MS = 9000;
 const OPTIONAL_ENRICHMENT_BUDGET_MS = 4500;
-const LIVE_REFRESH_BUDGET_MS = 7000;
+const LIVE_REFRESH_BUDGET_MS = 11000;
 const FLIGHT_STATUS_TTL_SECONDS = 10 * 60;
 const AIRLABS_MONTHLY_REQUEST_CAP = 900;
 const AIRLABS_ROUTE_CACHE_TTL_SECONDS = 7 * 24 * 60 * 60;
