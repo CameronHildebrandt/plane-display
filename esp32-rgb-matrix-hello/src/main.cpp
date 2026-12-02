@@ -19,6 +19,7 @@
 #include <Matter.h>
 #include "airport_cities.h"
 #include "aircraft_sprites.h"
+#include "aircraft_type_sprites.h"
 #include "air_canada_logo_32.h"
 #include "air_canada_jazz_logo_32.h"
 #include "alberta_health_logo_32.h"
@@ -2137,97 +2138,14 @@ AircraftSprite selectNextNoPlanesAircraftSprite() {
   return static_cast<AircraftSprite>(sprite);
 }
 
-bool typeContains(const char* type, const char* needle) {
-  return type && strstr(type, needle) != nullptr;
-}
-
-// ICAO designators are already normalised by the backend. Use an exact match
-// for one-off known types so a future, similarly named designator cannot be
-// accidentally captured by a broad family prefix.
-bool typeIs(const char* type, const char* icaoDesignator) {
-  return type && strcmp(type, icaoDesignator) == 0;
-}
-
 AircraftSprite aircraftSpriteForType(const char* type) {
   if (!type || !type[0] || strcmp(type, "-----") == 0) return AircraftSprite::Unknown;
-  if (typeContains(type, "V22") || typeContains(type, "CV22") || typeContains(type, "MV22")) {
-    return AircraftSprite::Osprey;
+  for (size_t index = 0; index < kAircraftTypeSpriteMappingCount; ++index) {
+    const AircraftTypeSpriteMapping& mapping = kAircraftTypeSpriteMappings[index];
+    if (strcmp(type, mapping.icaoType) == 0) {
+      return static_cast<AircraftSprite>(mapping.spriteIndex);
+    }
   }
-  if (typeContains(type, "B2A") || typeContains(type, "B2 ")) return AircraftSprite::B2Dorito;
-  if (typeContains(type, "B52") || typeContains(type, "B-52")) return AircraftSprite::Stratofortress;
-  if (typeContains(type, "GLID") || typeContains(type, "ASK") || typeContains(type, "ASW") ||
-      typeContains(type, "DG1") || typeContains(type, "DG5") || typeContains(type, "LS") ||
-      typeContains(type, "SZD")) return AircraftSprite::Glider;
-  if (typeContains(type, "BALLOON") || typeContains(type, "BALL") || typeContains(type, "HBAL")) {
-    return AircraftSprite::Balloon;
-  }
-  if (typeContains(type, "CH47") || typeContains(type, "CH46") || typeContains(type, "CH-47") ||
-      typeContains(type, "CH-46")) return AircraftSprite::DualRotorHelicopter;
-  // Helicopters first: some have manufacturer strings that otherwise resemble
-  // fixed-wing types (for example Bell and Airbus Helicopters).
-  if (typeContains(type, "H135") || typeContains(type, "H145") || typeContains(type, "H160") ||
-      typeContains(type, "EC") || typeContains(type, "AS") || typeContains(type, "BK") ||
-      typeContains(type, "B06") || typeContains(type, "BELL") || typeContains(type, "R22") ||
-      typeContains(type, "R44") || typeContains(type, "S76") || typeContains(type, "AW")) {
-    return AircraftSprite::SingleRotorHelicopter;
-  }
-  // Military fast jets have intentionally distinct delta planforms.
-  if (typeContains(type, "F16") || typeContains(type, "F18") || typeContains(type, "FA18") ||
-      typeContains(type, "F22") || typeContains(type, "F35") || typeContains(type, "F15") ||
-      typeContains(type, "F14") || typeContains(type, "F5") || typeContains(type, "A10") ||
-      typeContains(type, "MIG") || typeContains(type, "SU2") || typeContains(type, "SU3") ||
-      typeContains(type, "RAFALE") || typeContains(type, "TYPN")) return AircraftSprite::FighterJet;
-  // Four-engine turboprops are rare, but their prop discs are the defining cue.
-  if (typeContains(type, "C130") || typeContains(type, "C-130") || typeContains(type, "P3") ||
-      typeContains(type, "P-3") || typeContains(type, "L188") || typeContains(type, "DHC7") ||
-      typeContains(type, "A400") || typeContains(type, "AN12") || typeContains(type, "AN22")) {
-    return AircraftSprite::FourEngineProp;
-  }
-  // Single-engine private jets are deliberately separate from piston/turboprop
-  // singles. The Cirrus Vision Jet is the common example in our airspace.
-  if (typeContains(type, "SF50") || typeContains(type, "EA50") ||
-      typeContains(type, "EA55") || typeContains(type, "HA42")) {
-    return AircraftSprite::SingleEnginePrivate;
-  }
-  // Piston singles and single-engine utility props, including the Diamond
-  // DV-20 Katana and Cessna Caravan.
-  if (typeIs(type, "DV20") || typeContains(type, "C208") || typeContains(type, "C20") || typeContains(type, "C1") ||
-      typeContains(type, "C2") || typeContains(type, "C3") || typeContains(type, "C4") ||
-      typeContains(type, "C8") || typeContains(type, "PA") || typeContains(type, "SR2") ||
-      typeContains(type, "DA4") || typeContains(type, "DA6")) return AircraftSprite::SingleEngineProp;
-  // Dash 8, ATR, Saab, Beech and other commuter twins retain one-pixel prop discs.
-  if (typeContains(type, "DH8") || typeContains(type, "DHC") || typeContains(type, "AT4") ||
-      typeContains(type, "ATR") || typeContains(type, "SF3") || typeContains(type, "BE2") ||
-      typeContains(type, "BE3") || typeContains(type, "PC1") || typeContains(type, "C40") ||
-      typeContains(type, "C44") || typeContains(type, "SW4") || typeContains(type, "B350") ||
-      typeContains(type, "B190")) {
-    return AircraftSprite::TwinEngineProp;
-  }
-  // The 747/A340/A380/Il-96 and four-engined freighters retain four nacelles.
-  if (typeContains(type, "B74") || typeContains(type, "A34") || typeContains(type, "A38") ||
-      typeContains(type, "IL9") || typeContains(type, "IL7") || typeContains(type, "C17") ||
-      typeContains(type, "C-17") || typeContains(type, "A124") || typeContains(type, "A225") ||
-      typeContains(type, "C5A") || typeContains(type, "C5B") || typeContains(type, "C5M")) {
-    return AircraftSprite::QuadEngineJet;
-  }
-  // Rear-mounted twins are a distinct planform: regional jets, DC-9/MD-80
-  // family, and the classic trijets which have no dedicated supplied sprite.
-  if (typeContains(type, "B72") || typeContains(type, "B727") || typeContains(type, "MD1") ||
-      typeContains(type, "DC10") || typeContains(type, "L101") || typeContains(type, "MD8") ||
-      typeContains(type, "DC9") || typeContains(type, "E1") || typeContains(type, "E7") ||
-      typeContains(type, "E9") || typeContains(type, "CRJ") || typeContains(type, "ARJ") ||
-      typeContains(type, "SU9") || typeContains(type, "F70") || typeContains(type, "F10") ||
-      typeContains(type, "BAE")) return AircraftSprite::TwinEngineJetRearMounted;
-  // Business twins use their supplied narrow-body private-jet silhouette.
-  if (typeContains(type, "C5") || typeContains(type, "C6") || typeContains(type, "C7") ||
-      typeContains(type, "C68") || typeContains(type, "CL3") || typeContains(type, "CL6") ||
-      typeContains(type, "GLF") || typeContains(type, "LJ") || typeContains(type, "FA") ||
-      typeContains(type, "H25") || typeContains(type, "E35")) return AircraftSprite::TwinEnginePrivate;
-  // All remaining normal two-engined airliners share the swept-wing planform.
-  if (typeContains(type, "B77") || typeContains(type, "B78") || typeContains(type, "A33") ||
-      typeContains(type, "A35") || typeContains(type, "B73") || typeContains(type, "A31") ||
-      typeContains(type, "A32") || typeContains(type, "A21") || typeContains(type, "B75") ||
-      typeContains(type, "B71")) return AircraftSprite::TwinEngineJet;
   return AircraftSprite::Unknown;
 }
 
