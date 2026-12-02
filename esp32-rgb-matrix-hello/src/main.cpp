@@ -2141,6 +2141,13 @@ bool typeContains(const char* type, const char* needle) {
   return type && strstr(type, needle) != nullptr;
 }
 
+// ICAO designators are already normalised by the backend. Use an exact match
+// for one-off known types so a future, similarly named designator cannot be
+// accidentally captured by a broad family prefix.
+bool typeIs(const char* type, const char* icaoDesignator) {
+  return type && strcmp(type, icaoDesignator) == 0;
+}
+
 AircraftSprite aircraftSpriteForType(const char* type) {
   if (!type || !type[0] || strcmp(type, "-----") == 0) return AircraftSprite::Unknown;
   if (typeContains(type, "V22") || typeContains(type, "CV22") || typeContains(type, "MV22")) {
@@ -2182,8 +2189,9 @@ AircraftSprite aircraftSpriteForType(const char* type) {
       typeContains(type, "EA55") || typeContains(type, "HA42")) {
     return AircraftSprite::SingleEnginePrivate;
   }
-  // Piston singles and single-engine utility props, including the Cessna Caravan.
-  if (typeContains(type, "C208") || typeContains(type, "C20") || typeContains(type, "C1") ||
+  // Piston singles and single-engine utility props, including the Diamond
+  // DV-20 Katana and Cessna Caravan.
+  if (typeIs(type, "DV20") || typeContains(type, "C208") || typeContains(type, "C20") || typeContains(type, "C1") ||
       typeContains(type, "C2") || typeContains(type, "C3") || typeContains(type, "C4") ||
       typeContains(type, "C8") || typeContains(type, "PA") || typeContains(type, "SR2") ||
       typeContains(type, "DA4") || typeContains(type, "DA6")) return AircraftSprite::SingleEngineProp;
