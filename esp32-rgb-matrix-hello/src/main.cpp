@@ -1808,10 +1808,10 @@ struct IndicatorRgb {
   uint8_t blue;
 };
 
-// The display-progress bar's established accent. Keeping this explicit lets
-// airline-coloured pips remain legible without making the overall timeline
-// visually noisy. Hex: #C21F5B.
-constexpr IndicatorRgb kProgressPink = {194, 31, 91};
+// Pink is reserved for the final boot-screen background. The display-progress
+// bar stays neutral so the airline-coloured pips are immediately recognisable.
+constexpr IndicatorRgb kBootPink = {194, 31, 91}; // #C21F5B
+constexpr IndicatorRgb kProgressWhite = {255, 255, 255};
 constexpr IndicatorRgb kUnknownOperatorGrey = {160, 160, 160};
 
 // A dot previews its own airline. Neutral grey keeps unknown operators quiet
@@ -1835,11 +1835,11 @@ void drawRotationIndicator() {
   // bundle from the route-progress tracker on the final row (63).
   constexpr int16_t y = kPanelHeight - 2 - kRotationIndicatorHeight;
   const uint16_t black = matrix.color565(0, 0, 0);
-  const uint16_t brightBrand = visibleColor(kProgressPink.red, kProgressPink.green, kProgressPink.blue);
-  // Match the existing pink indicator's roughly 10% resting brightness.
-  const uint8_t dimRed = static_cast<uint8_t>(kProgressPink.red / 10);
-  const uint8_t dimGreen = static_cast<uint8_t>(kProgressPink.green / 10);
-  const uint8_t dimBlue = static_cast<uint8_t>(kProgressPink.blue / 10);
+  const uint16_t brightBrand = visibleColor(kProgressWhite.red, kProgressWhite.green, kProgressWhite.blue);
+  // Preserve the indicator's existing roughly 10% resting brightness.
+  const uint8_t dimRed = static_cast<uint8_t>(kProgressWhite.red / 10);
+  const uint8_t dimGreen = static_cast<uint8_t>(kProgressWhite.green / 10);
+  const uint8_t dimBlue = static_cast<uint8_t>(kProgressWhite.blue / 10);
   matrix.fillRect(x, y, kRotationIndicatorWidth, kRotationIndicatorHeight, black);
 
   // Keep the original 1px gap through 16 aircraft. Above that, fit each of
@@ -1894,9 +1894,9 @@ void drawRotationIndicator() {
   const float completed = completion * kRotationIndicatorWidth;
   for (uint8_t column = 0; column < kRotationIndicatorWidth; ++column) {
     const float level = constrain(completed - column, 0.0f, 1.0f);
-    const uint8_t red = static_cast<uint8_t>(dimRed + (kProgressPink.red - dimRed) * level);
-    const uint8_t green = static_cast<uint8_t>(dimGreen + (kProgressPink.green - dimGreen) * level);
-    const uint8_t blue = static_cast<uint8_t>(dimBlue + (kProgressPink.blue - dimBlue) * level);
+    const uint8_t red = static_cast<uint8_t>(dimRed + (kProgressWhite.red - dimRed) * level);
+    const uint8_t green = static_cast<uint8_t>(dimGreen + (kProgressWhite.green - dimGreen) * level);
+    const uint8_t blue = static_cast<uint8_t>(dimBlue + (kProgressWhite.blue - dimBlue) * level);
     matrix.drawPixel(x + column, y + 3, visibleColor(red, green, blue));
   }
 }
@@ -2379,7 +2379,7 @@ void playBootAnimation() {
     drawBootChevronLeadingEdge(redProgress, nextRed, visibleColor(105, 12, 26));
     drawBootChevronLeadingEdge(blueProgress, nextBlue, visibleColor(22, 64, 190));
     drawBootChevronLeadingEdge(purpleProgress, nextPurple,
-                               visibleColor(kProgressPink.red, kProgressPink.green, kProgressPink.blue));
+                               visibleColor(kBootPink.red, kBootPink.green, kBootPink.blue));
     redProgress = nextRed;
     blueProgress = nextBlue;
     purpleProgress = nextPurple;
@@ -2388,7 +2388,7 @@ void playBootAnimation() {
   // Finish the final sub-frame by painting only the remaining leading edge,
   // then overlay the name on the background already drawn by the chevrons.
   drawBootChevronLeadingEdge(purpleProgress, 1.0f,
-                             visibleColor(kProgressPink.red, kProgressPink.green, kProgressPink.blue));
+                             visibleColor(kBootPink.red, kBootPink.green, kBootPink.blue));
   drawBootHoldText();
   bootTransitionPending = true;
 }
