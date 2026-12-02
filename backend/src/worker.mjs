@@ -419,18 +419,44 @@ async function authenticateSession(request, store) {
   return isToken(token) ? store.findDeviceBySessionHash(await hash(token), unix()) : null;
 }
 async function liveFlights(device, store, env) {
+  // Do not make the fallback fully sequential. ADSB.lol is normally the
+  // preferred live-position source, but a nine-second ADSB timeout followed
+  // by an OpenSky request cannot fit inside the display's eleven-second
+  // deadline. Give ADSB.lol a short head start, then launch OpenSky if it is
+  // slow (or immediately if it fails). This preserves the normal source while
+  // guaranteeing the fallback still has useful time to answer.
+  const trackedPromise = valueWithin(activeTrackedFlights(device, store, env), [], 3000, "special-flight lookup");
+  let startOpenSky;
+  const openSkyStart = new Promise(resolve => { startOpenSky = resolve; });
+  let openSkyLaunched = false;
+  const launchOpenSky = () => {
+    if (openSkyLaunched) return;
+    openSkyLaunched = true;
+    startOpenSky();
+  };
+  const adsbProvider = adsbLolFlights(device, store, env)
+    .then(flights => ({ source: "adsb.lol", flights }));
+  // Attach this handler separately so an immediate ADSB failure starts the
+  // backup without waiting for the head-start timer.
+  adsbProvider.catch(() => launchOpenSky());
+  const fallbackTimer = setTimeout(launchOpenSky, 4500);
+  const openSkyProvider = openSkyStart
+    .then(() => openSkyFlights(device, store, env))
+    .then(flights => ({ source: "opensky", flights }));
+  let nearby;
   try {
-    const [nearby, tracked] = await Promise.all([
-      adsbLolFlights(device, store, env),
-      valueWithin(activeTrackedFlights(device, store, env), [], 3000, "special-flight lookup")
-    ]);
-    return { source: "adsb.lol", flights: sortFlightsForDisplay(filterIncompleteFlights(device, mergeTrackedFlights(nearby, tracked))).slice(0, 20) };
+    nearby = await Promise.any([adsbProvider, openSkyProvider]);
+  } catch (error) {
+    console.log("Both live flight providers failed", error instanceof Error ? error.message : String(error));
+    throw error;
+  } finally {
+    clearTimeout(fallbackTimer);
   }
-  catch (adsbError) {
-    console.log("ADSB.lol request failed; trying OpenSky", adsbError instanceof Error ? adsbError.message : String(adsbError));
-    const [nearby, tracked] = await Promise.all([openSkyFlights(device, store, env), activeTrackedFlights(device, store, env)]);
-    return { source: "opensky", flights: sortFlightsForDisplay(filterIncompleteFlights(device, mergeTrackedFlights(nearby, tracked))).slice(0, 20) };
-  }
+  const tracked = await trackedPromise;
+  return {
+    source: nearby.source,
+    flights: sortFlightsForDisplay(filterIncompleteFlights(device, mergeTrackedFlights(nearby.flights, tracked))).slice(0, 20)
+  };
 }
 
 async function fetchProvider(fetcher, input, init = {}, timeoutMs = PROVIDER_TIMEOUT_MS) {
