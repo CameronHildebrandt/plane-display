@@ -101,6 +101,7 @@ constexpr AircraftTypeSpriteMapping kAircraftTypeSpriteMappings[] PROGMEM = {
   {"B412", 8},  // single_rotor_helicopter
   {"B429", 8},  // single_rotor_helicopter
   {"B52", 10},  // stratofortress
+  {"B52H", 10},  // stratofortress
   {"B712", 6},  // twin_engine_jet_rear_mounted
   {"B721", 6},  // twin_engine_jet_rear_mounted
   {"B722", 6},  // twin_engine_jet_rear_mounted

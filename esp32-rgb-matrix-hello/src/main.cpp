@@ -2162,11 +2162,19 @@ AircraftSprite selectNextNoPlanesAircraftSprite() {
 
 AircraftSprite aircraftSpriteForType(const char* type) {
   if (!type || !type[0] || strcmp(type, "-----") == 0) return AircraftSprite::Unknown;
-  for (size_t index = 0; index < kAircraftTypeSpriteMappingCount; ++index) {
+  // The generated table is lexicographically sorted. A card can be painted
+  // many times during a transition, so do not linearly compare against every
+  // known ICAO designator on each paint. This remains an exact match while
+  // cutting the worst case from 363 string comparisons to nine.
+  size_t low = 0;
+  size_t high = kAircraftTypeSpriteMappingCount;
+  while (low < high) {
+    const size_t index = low + (high - low) / 2;
     const AircraftTypeSpriteMapping& mapping = kAircraftTypeSpriteMappings[index];
-    if (strcmp(type, mapping.icaoType) == 0) {
-      return static_cast<AircraftSprite>(mapping.spriteIndex);
-    }
+    const int comparison = strcmp(type, mapping.icaoType);
+    if (comparison == 0) return static_cast<AircraftSprite>(mapping.spriteIndex);
+    if (comparison < 0) high = index;
+    else low = index + 1;
   }
   return AircraftSprite::Unknown;
 }
