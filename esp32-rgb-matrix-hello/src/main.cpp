@@ -1802,16 +1802,83 @@ int16_t rotationIndicatorPipOffset(uint8_t index) {
   return routeCount <= 16 ? index * 2 : index;
 }
 
-// The lower-left indicator belongs to the card currently on screen. Keep its
-// familiar pink identity for an unknown operator, but let recognised brands
-// carry their colour through both the moving pip and the elapsed-time line.
-void rotationIndicatorRgb(const Route& route, uint8_t& red, uint8_t& green, uint8_t& blue) {
+struct IndicatorRgb {
+  uint8_t red;
+  uint8_t green;
+  uint8_t blue;
+};
+
+// A dot previews its own airline, while the elapsed bar belongs to the
+// current card. Unknown operators retain the established pink fallback.
+IndicatorRgb rotationIndicatorRgb(const Route& route) {
+  IndicatorRgb color = {};
+  uint8_t& red = color.red;
+  uint8_t& green = color.green;
+  uint8_t& blue = color.blue;
   operatorBrandRgb(route, red, green, blue);
   if (red == 0 && green == 0 && blue == 0) {
     red = 194;
     green = 31;
     blue = 91;
   }
+  return color;
+}
+
+void rgbToHsv(const IndicatorRgb& rgb, float& hue, float& saturation, float& value) {
+  const float red = rgb.red / 255.0f;
+  const float green = rgb.green / 255.0f;
+  const float blue = rgb.blue / 255.0f;
+  const float maximum = max(red, max(green, blue));
+  const float minimum = min(red, min(green, blue));
+  const float delta = maximum - minimum;
+  value = maximum;
+  saturation = maximum == 0.0f ? 0.0f : delta / maximum;
+  if (delta == 0.0f) {
+    hue = 0.0f;
+  } else if (maximum == red) {
+    hue = fmodf((green - blue) / delta, 6.0f) / 6.0f;
+  } else if (maximum == green) {
+    hue = ((blue - red) / delta + 2.0f) / 6.0f;
+  } else {
+    hue = ((red - green) / delta + 4.0f) / 6.0f;
+  }
+  if (hue < 0.0f) hue += 1.0f;
+}
+
+IndicatorRgb hsvToRgb(float hue, float saturation, float value) {
+  hue = hue - floorf(hue);
+  const float chroma = value * saturation;
+  const float sector = hue * 6.0f;
+  const float secondary = chroma * (1.0f - fabsf(fmodf(sector, 2.0f) - 1.0f));
+  float red = 0.0f, green = 0.0f, blue = 0.0f;
+  if (sector < 1.0f) { red = chroma; green = secondary; }
+  else if (sector < 2.0f) { red = secondary; green = chroma; }
+  else if (sector < 3.0f) { green = chroma; blue = secondary; }
+  else if (sector < 4.0f) { green = secondary; blue = chroma; }
+  else if (sector < 5.0f) { red = secondary; blue = chroma; }
+  else { red = chroma; blue = secondary; }
+  const float match = value - chroma;
+  return {
+    static_cast<uint8_t>(roundf((red + match) * 255.0f)),
+    static_cast<uint8_t>(roundf((green + match) * 255.0f)),
+    static_cast<uint8_t>(roundf((blue + match) * 255.0f))
+  };
+}
+
+// Interpolate hue on the shortest arc of the colour wheel. Unlike linear RGB
+// blending, this never takes two saturated airline colours through grey.
+IndicatorRgb interpolateIndicatorRgb(const IndicatorRgb& from, const IndicatorRgb& to, float progress) {
+  progress = constrain(progress, 0.0f, 1.0f);
+  float fromHue, fromSaturation, fromValue;
+  float toHue, toSaturation, toValue;
+  rgbToHsv(from, fromHue, fromSaturation, fromValue);
+  rgbToHsv(to, toHue, toSaturation, toValue);
+  float hueDelta = toHue - fromHue;
+  if (hueDelta > 0.5f) hueDelta -= 1.0f;
+  if (hueDelta < -0.5f) hueDelta += 1.0f;
+  return hsvToRgb(fromHue + hueDelta * progress,
+                  fromSaturation + (toSaturation - fromSaturation) * progress,
+                  fromValue + (toValue - fromValue) * progress);
 }
 
 void drawRotationIndicator() {
@@ -1821,14 +1888,20 @@ void drawRotationIndicator() {
   // bundle from the route-progress tracker on the final row (63).
   constexpr int16_t y = kPanelHeight - 2 - kRotationIndicatorHeight;
   const uint16_t black = matrix.color565(0, 0, 0);
-  uint8_t brandRed, brandGreen, brandBlue;
-  rotationIndicatorRgb(routes[routeIndex], brandRed, brandGreen, brandBlue);
-  const uint16_t brightBrand = visibleColor(brandRed, brandGreen, brandBlue);
+  const IndicatorRgb outgoingBrand = rotationIndicatorRgb(routes[routeIndex]);
+  IndicatorRgb activeBrand = outgoingBrand;
+  if (letterTransitionActive && letterTransitionRouteIndex < routeCount) {
+    const float transition = static_cast<float>(min(millis() - letterTransitionStartMillis,
+                                                     kIndicatorTransitionMillis)) /
+                             kIndicatorTransitionMillis;
+    activeBrand = interpolateIndicatorRgb(outgoingBrand,
+        rotationIndicatorRgb(routes[letterTransitionRouteIndex]), transition);
+  }
+  const uint16_t brightBrand = visibleColor(activeBrand.red, activeBrand.green, activeBrand.blue);
   // Match the existing pink indicator's roughly 10% resting brightness.
-  const uint8_t dimRed = static_cast<uint8_t>(brandRed / 10);
-  const uint8_t dimGreen = static_cast<uint8_t>(brandGreen / 10);
-  const uint8_t dimBlue = static_cast<uint8_t>(brandBlue / 10);
-  const uint16_t dimBrand = visibleColor(dimRed, dimGreen, dimBlue);
+  const uint8_t dimRed = static_cast<uint8_t>(activeBrand.red / 10);
+  const uint8_t dimGreen = static_cast<uint8_t>(activeBrand.green / 10);
+  const uint8_t dimBlue = static_cast<uint8_t>(activeBrand.blue / 10);
   matrix.fillRect(x, y, kRotationIndicatorWidth, kRotationIndicatorHeight, black);
 
   // Keep the original 1px gap through 16 aircraft. Above that, fit each of
@@ -1837,7 +1910,12 @@ void drawRotationIndicator() {
   const uint8_t activePip = rotationIndicatorPipForRoute(routeIndex);
   for (uint8_t pip = 0; pip < pipCount; ++pip) {
     const bool stableActive = !rotationPipTransitionActive && pip == activePip;
-    matrix.drawPixel(x + rotationIndicatorPipOffset(pip), y + 1, stableActive ? brightBrand : dimBrand);
+    const IndicatorRgb pipBrand = rotationIndicatorRgb(routes[pip]);
+    const uint8_t brightness = stableActive ? 255 : 26;
+    matrix.drawPixel(x + rotationIndicatorPipOffset(pip), y + 1,
+                     visibleColor(static_cast<uint8_t>(pipBrand.red * brightness / 255),
+                                  static_cast<uint8_t>(pipBrand.green * brightness / 255),
+                                  static_cast<uint8_t>(pipBrand.blue * brightness / 255)));
   }
 
   if (rotationPipTransitionActive) {
@@ -1876,9 +1954,9 @@ void drawRotationIndicator() {
   const float completed = completion * kRotationIndicatorWidth;
   for (uint8_t column = 0; column < kRotationIndicatorWidth; ++column) {
     const float level = constrain(completed - column, 0.0f, 1.0f);
-    const uint8_t red = static_cast<uint8_t>(dimRed + (brandRed - dimRed) * level);
-    const uint8_t green = static_cast<uint8_t>(dimGreen + (brandGreen - dimGreen) * level);
-    const uint8_t blue = static_cast<uint8_t>(dimBlue + (brandBlue - dimBlue) * level);
+    const uint8_t red = static_cast<uint8_t>(dimRed + (activeBrand.red - dimRed) * level);
+    const uint8_t green = static_cast<uint8_t>(dimGreen + (activeBrand.green - dimGreen) * level);
+    const uint8_t blue = static_cast<uint8_t>(dimBlue + (activeBrand.blue - dimBlue) * level);
     matrix.drawPixel(x + column, y + 3, visibleColor(red, green, blue));
   }
 }
