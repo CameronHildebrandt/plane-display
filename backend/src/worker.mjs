@@ -739,7 +739,11 @@ async function adsbLolFlights(device, store, env) {
     const routed = applyRoutes(flights, await adsbLolRoutes(rawAircraft, fetcher));
     return enrichAirlineNames(await enrichAircraftDetails(await enrichAirLabsRoutes(routed, store, env, fetcher), store, fetcher), store, fetcher);
   })();
-  return valueWithin(enriched, flights, OPTIONAL_ENRICHMENT_BUDGET_MS, "flight enrichment");
+  // Position availability is more important than labels. The display can
+  // gracefully show an aircraft with unknown route/company data, but it cannot
+  // recover from an empty provider response caused by optional ADSBDB,
+  // routeset, or AirLabs calls. Give enrichment a brief head start only.
+  return valueWithin(enriched, flights, 750, "flight enrichment");
 }
 
 // ADSB.lol remains authoritative for the aircraft's live position and
@@ -955,20 +959,19 @@ async function openSkyFlights(device, store, env) {
   const latitudeDelta = device.radiusKm / 111.32;
   const longitudeDelta = device.radiusKm / (111.32 * Math.max(.1, Math.cos(device.latitude * Math.PI / 180)));
   const params = new URLSearchParams({ lamin: String(device.latitude - latitudeDelta), lamax: String(device.latitude + latitudeDelta), lomin: String(device.longitude - longitudeDelta), lomax: String(device.longitude + longitudeDelta) });
-  const headers = {};
-  if (env.OPEN_SKY_CLIENT_ID && env.OPEN_SKY_CLIENT_SECRET) {
+  // This is a resilience fallback, so avoid placing OAuth in front of the
+  // actual position request. The public feed is often enough and starts
+  // immediately; only pay the token round-trip if it rate-limits us.
+  let response = await fetchProvider(fetcher, `https://opensky-network.org/api/states/all?${params}`);
+  if (!response.ok && env.OPEN_SKY_CLIENT_ID && env.OPEN_SKY_CLIENT_SECRET) {
     try {
-      headers.Authorization = `Bearer ${await getOpenSkyToken(env, fetcher)}`;
+      const token = await getOpenSkyToken(env, fetcher);
+      response = await fetchProvider(fetcher, `https://opensky-network.org/api/states/all?${params}`, {
+        headers: { Authorization: `Bearer ${token}` }
+      });
     } catch (error) {
-      // OpenSky's public read endpoint remains useful during an OAuth outage.
-      // Never let optional credentials turn a working fallback into no data.
-      console.log("OpenSky OAuth unavailable; trying public feed", error instanceof Error ? error.message : String(error));
+      console.log("OpenSky OAuth fallback unavailable", error instanceof Error ? error.message : String(error));
     }
-  }
-  let response = await fetchProvider(fetcher, `https://opensky-network.org/api/states/all?${params}`, { headers });
-  if (!response.ok && headers.Authorization) {
-    console.log(`OpenSky authenticated feed returned ${response.status}; retrying public feed`);
-    response = await fetchProvider(fetcher, `https://opensky-network.org/api/states/all?${params}`);
   }
   if (!response.ok) throw new Error(`OpenSky returned ${response.status}`);
   const data = await response.json();
@@ -981,7 +984,7 @@ async function openSkyFlights(device, store, env) {
     .filter(Boolean)
     .sort((a, b) => a.distanceKm - b.distanceKm)
     .slice(0, 20);
-  return valueWithin(enrichAirLabsRoutes(flights, store, env, fetcher), flights, OPTIONAL_ENRICHMENT_BUDGET_MS, "OpenSky route enrichment");
+  return valueWithin(enrichAirLabsRoutes(flights, store, env, fetcher), flights, 750, "OpenSky route enrichment");
 }
 
 async function getOpenSkyToken(env, fetcher) {
