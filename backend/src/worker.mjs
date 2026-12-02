@@ -6,6 +6,14 @@ const SESSION_TTL_SECONDS = 90 * 24 * 60 * 60;
 const ADMIN_SESSION_TTL_SECONDS = 30 * 24 * 60 * 60;
 const WEBAUTHN_CHALLENGE_TTL_SECONDS = 5 * 60;
 const SNAPSHOT_TTL_SECONDS = 120;
+// A provider outage should not make a departed aircraft live forever.  The
+// display can gracefully finish its current card when it receives an empty
+// successful refresh, so retain a last-known snapshot only briefly.
+const MAX_STALE_SNAPSHOT_SECONDS = 5 * 60;
+// ADSB.lol can retain an aircraft in a point response after its last received
+// position. Its `seen_pos` field is the age of that position; never turn an
+// hours-old location into a fresh display snapshot.
+const MAX_LIVE_POSITION_AGE_SECONDS = 90;
 // The ESP32 abandons a slow refresh after twelve seconds. Leave it a generous
 // margin for TLS and JSON parsing: live positions must win over optional
 // branding/route enrichment whenever an upstream provider is sluggish.
@@ -130,12 +138,15 @@ async function flightPayload(device, store, env) {
     return json(payload, 200, { "Cache-Control": "private, max-age=60", "X-Data-Age-Seconds": "0" });
   } catch (error) {
     // A stale snapshot is much more useful to a display than an error during a provider hiccup.
-    if (cached) {
+    if (cached && now - cached.fetchedAt <= MAX_STALE_SNAPSHOT_SECONDS) {
       const payload = { ...cached.payload, displayName: device.name, firmwareVersion, firmware, dataAgeSeconds: now - cached.fetchedAt, stale: true };
       return json(payload, 200, { "Cache-Control": "no-store", "X-Data-Age-Seconds": String(now - cached.fetchedAt), "Warning": "110 - Response is stale" });
     }
     console.log("OpenSky request failed", error instanceof Error ? error.message : String(error));
-    return json({ error: "Live flight data is temporarily unavailable. Try again shortly." }, 503, { "Cache-Control": "no-store" });
+    // Deliberately return an empty, successful refresh after the grace period.
+    // Firmware treats a 5xx as "keep the old card", while this lets it finish
+    // the current scene and remove flights that are no longer verifiably live.
+    return json({ displayName: device.name, generatedAt: new Date().toISOString(), dataAgeSeconds: cached ? now - cached.fetchedAt : 0, source: "unavailable", firmwareVersion, firmware, stale: Boolean(cached), flights: [] }, 200, { "Cache-Control": "no-store", "X-Data-Age-Seconds": String(cached ? now - cached.fetchedAt : 0) });
   }
 }
 
@@ -688,7 +699,9 @@ async function adsbLolFlights(device, store, env) {
   const data = await response.json();
   const rawAircraft = Array.isArray(data.ac) ? data.ac : [];
   const flights = rawAircraft
-    .filter(a => a.lat !== undefined && a.lon !== undefined && (device.includeGrounded || a.alt_baro !== "ground"))
+    .filter(a => a.lat !== undefined && a.lon !== undefined &&
+      (device.includeGrounded || a.alt_baro !== "ground") &&
+      (!Number.isFinite(Number(a.seen_pos)) || Number(a.seen_pos) <= MAX_LIVE_POSITION_AGE_SECONDS))
     .map(a => normalizeAdsbLolState(a, device))
     .filter(Boolean)
     .sort((a, b) => a.distanceKm - b.distanceKm)
@@ -931,8 +944,10 @@ async function openSkyFlights(device, store, env) {
   if (!response.ok) throw new Error(`OpenSky returned ${response.status}`);
   const data = await response.json();
   const aircraft = Array.isArray(data.states) ? data.states : [];
+  const now = unix();
   const flights = aircraft
-    .filter(s => s[5] !== null && s[6] !== null && (device.includeGrounded || !s[8]))
+    .filter(s => s[5] !== null && s[6] !== null && (device.includeGrounded || !s[8]) &&
+      (s[4] === null || s[4] === undefined || !Number.isFinite(Number(s[4])) || now - Number(s[4]) <= MAX_LIVE_POSITION_AGE_SECONDS))
     .map(s => normalizeOpenSkyState(s, device))
     .filter(Boolean)
     .sort((a, b) => a.distanceKm - b.distanceKm)

@@ -34,6 +34,29 @@ test("device fetches cached flight-data contract", async () => {
   assert.equal(body.flights[0].flightProgressEstimated, true);
 });
 
+test("does not turn a stale ADSB.lol position into a fresh nearby flight", async () => {
+  const { store, key } = await setup();
+  const source = { fetch: async url => {
+    if (String(url).includes("/api/0/routeset")) return new Response(JSON.stringify([]));
+    assert.match(String(url), /api\.adsb\.lol\/v2\/point/);
+    return new Response(JSON.stringify({ ac: [{ hex: "c0stale", flight: "CFTEN", r: "C-FTEN", t: "C208", lat: 53.6, lon: -113.6, seen_pos: 4 * 60 * 60 }] }));
+  } };
+  const response = await handle(request("/flightdata", { headers: { "X-Device-Key": key } }), store, source);
+  assert.equal(response.status, 200);
+  assert.deepEqual((await response.json()).flights, []);
+});
+
+test("expires a stale snapshot instead of preserving departed flights indefinitely", async () => {
+  const { store, key } = await setup();
+  await store.putSnapshot("test", { generatedAt: "2026-01-01T00:00:00.000Z", source: "adsb.lol", flights: [{ flightNumber: "CFTEN" }] }, Math.floor(Date.now() / 1000) - 301);
+  const source = { fetch: async () => { throw new Error("provider offline"); } };
+  const response = await handle(request("/flightdata", { headers: { "X-Device-Key": key } }), store, source);
+  assert.equal(response.status, 200);
+  const body = await response.json();
+  assert.equal(body.source, "unavailable");
+  assert.deepEqual(body.flights, []);
+});
+
 test("flight data carries only a validated authenticated firmware manifest", async () => {
   const { store, key } = await setup();
   const release = {

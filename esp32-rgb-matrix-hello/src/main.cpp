@@ -1259,7 +1259,11 @@ bool registrationsMatch(const char* first, const char* second) {
 
 const TailOverride* tailOverrideFor(const Route& route) {
   for (size_t index = 0; index < kTailOverrideCount; ++index) {
-    if (registrationsMatch(route.registration, kTailOverrides[index].registration)) {
+    // A few private/medical aircraft broadcast their registration as the
+    // callsign. Treat that exact registration-form callsign as the same strong
+    // identity when the dedicated registration field is omitted by a feed.
+    if (registrationsMatch(route.registration, kTailOverrides[index].registration) ||
+        registrationsMatch(route.flightNumber, kTailOverrides[index].registration)) {
       return &kTailOverrides[index];
     }
   }
@@ -1798,6 +1802,18 @@ int16_t rotationIndicatorPipOffset(uint8_t index) {
   return routeCount <= 16 ? index * 2 : index;
 }
 
+// The lower-left indicator belongs to the card currently on screen. Keep its
+// familiar pink identity for an unknown operator, but let recognised brands
+// carry their colour through both the moving pip and the elapsed-time line.
+void rotationIndicatorRgb(const Route& route, uint8_t& red, uint8_t& green, uint8_t& blue) {
+  operatorBrandRgb(route, red, green, blue);
+  if (red == 0 && green == 0 && blue == 0) {
+    red = 194;
+    green = 31;
+    blue = 91;
+  }
+}
+
 void drawRotationIndicator() {
   if (routeCount == 0 || !showingFlightPage()) return;
   constexpr int16_t x = 1;
@@ -1805,8 +1821,14 @@ void drawRotationIndicator() {
   // bundle from the route-progress tracker on the final row (63).
   constexpr int16_t y = kPanelHeight - 2 - kRotationIndicatorHeight;
   const uint16_t black = matrix.color565(0, 0, 0);
-  const uint16_t brightPink = visibleColor(194, 31, 91);
-  const uint16_t dimPink = visibleColor(19, 3, 9);
+  uint8_t brandRed, brandGreen, brandBlue;
+  rotationIndicatorRgb(routes[routeIndex], brandRed, brandGreen, brandBlue);
+  const uint16_t brightBrand = visibleColor(brandRed, brandGreen, brandBlue);
+  // Match the existing pink indicator's roughly 10% resting brightness.
+  const uint8_t dimRed = static_cast<uint8_t>(brandRed / 10);
+  const uint8_t dimGreen = static_cast<uint8_t>(brandGreen / 10);
+  const uint8_t dimBlue = static_cast<uint8_t>(brandBlue / 10);
+  const uint16_t dimBrand = visibleColor(dimRed, dimGreen, dimBlue);
   matrix.fillRect(x, y, kRotationIndicatorWidth, kRotationIndicatorHeight, black);
 
   // Keep the original 1px gap through 16 aircraft. Above that, fit each of
@@ -1815,7 +1837,7 @@ void drawRotationIndicator() {
   const uint8_t activePip = rotationIndicatorPipForRoute(routeIndex);
   for (uint8_t pip = 0; pip < pipCount; ++pip) {
     const bool stableActive = !rotationPipTransitionActive && pip == activePip;
-    matrix.drawPixel(x + rotationIndicatorPipOffset(pip), y + 1, stableActive ? brightPink : dimPink);
+    matrix.drawPixel(x + rotationIndicatorPipOffset(pip), y + 1, stableActive ? brightBrand : dimBrand);
   }
 
   if (rotationPipTransitionActive) {
@@ -1837,7 +1859,7 @@ void drawRotationIndicator() {
       bubbleX = x + rotationIndicatorPipOffset(rotationPipFrom) + kWrapOffsets[phase];
       if (phase == 3) bubbleX = x + rotationIndicatorPipOffset(rotationPipTo);
     }
-    matrix.drawPixel(bubbleX, y + 1, brightPink);
+    matrix.drawPixel(bubbleX, y + 1, brightBrand);
   }
 
   float completion = 0.0f;
@@ -1854,9 +1876,9 @@ void drawRotationIndicator() {
   const float completed = completion * kRotationIndicatorWidth;
   for (uint8_t column = 0; column < kRotationIndicatorWidth; ++column) {
     const float level = constrain(completed - column, 0.0f, 1.0f);
-    const uint8_t red = static_cast<uint8_t>(19 + (194 - 19) * level);
-    const uint8_t green = static_cast<uint8_t>(3 + (31 - 3) * level);
-    const uint8_t blue = static_cast<uint8_t>(9 + (91 - 9) * level);
+    const uint8_t red = static_cast<uint8_t>(dimRed + (brandRed - dimRed) * level);
+    const uint8_t green = static_cast<uint8_t>(dimGreen + (brandGreen - dimGreen) * level);
+    const uint8_t blue = static_cast<uint8_t>(dimBlue + (brandBlue - dimBlue) * level);
     matrix.drawPixel(x + column, y + 3, visibleColor(red, green, blue));
   }
 }
