@@ -46,6 +46,7 @@ export async function handle(request, store, env = {}) {
   if (path === "/flightdata" && request.method === "GET") return flightData(request, store, env);
   if (path === "/api/device/pairing" && request.method === "POST") return createPairing(request, store, url);
   if (path === "/api/device/config" && request.method === "GET") return deviceConfig(request, store);
+  if (path === "/api/device/provider-health" && request.method === "GET") return providerHealth(request, store, env);
   if (path === "/api/device/rotate" && request.method === "POST") return rotateDeviceKey(request, store);
   if (path === "/admin/api/setup/options" && request.method === "POST") return adminRegistrationOptions(request, store, env, url);
   if (path === "/admin/api/setup/verify" && request.method === "POST") return adminRegistrationVerify(request, store, env, url);
@@ -219,6 +220,48 @@ async function deviceConfig(request, store) {
   // Settings edits must be visible as soon as a display exits its QR screen.
   // Do not allow an intermediary cache to replay an old name or location.
   return json({ name: device.name, latitude: device.latitude, longitude: device.longitude, radiusKm: device.radiusKm, includeGrounded: Boolean(device.includeGrounded), hideIncompleteData: Boolean(device.hideIncompleteData), debugPack: selectedDebugPack(device.debugMode)?.id || null, rotateKey: Boolean(device.rotationRequested) }, 200, { "Cache-Control": "no-store" });
+}
+
+// This endpoint is deliberately device-authenticated: it exposes only the
+// live providers' status and rate-limit metadata, never their credentials,
+// while letting us diagnose quota failures from the same Cloudflare egress
+// network the normal display refresh actually uses.
+async function providerHealth(request, store, env) {
+  const device = await authenticateDevice(request, store);
+  if (!device) return json({ error: "Device authentication required" }, 401);
+  const fetcher = env.fetch || fetch;
+  const radiusNm = Math.min(250, device.radiusKm / 1.852);
+  const latitudeDelta = device.radiusKm / 111.32;
+  const longitudeDelta = device.radiusKm / (111.32 * Math.max(.1, Math.cos(device.latitude * Math.PI / 180)));
+  const params = new URLSearchParams({ lamin: String(device.latitude - latitudeDelta), lamax: String(device.latitude + latitudeDelta), lomin: String(device.longitude - longitudeDelta), lomax: String(device.longitude + longitudeDelta) });
+
+  const probe = async (name, run) => {
+    const started = Date.now();
+    try {
+      const response = await run();
+      const rateLimitRemaining = response.headers.get("X-Rate-Limit-Remaining") || response.headers.get("X-RateLimit-Remaining");
+      const rateLimit = response.headers.get("X-Rate-Limit-Limit") || response.headers.get("X-RateLimit-Limit");
+      const retryAfter = response.headers.get("X-Rate-Limit-Retry-After-Seconds") || response.headers.get("Retry-After");
+      // The diagnostic needs only headers; releasing the body keeps this
+      // single-purpose probe cheap even around a busy airspace.
+      await response.body?.cancel();
+      return { provider: name, ok: response.ok, status: response.status,
+        latencyMs: Date.now() - started, rateLimitRemaining, rateLimit, retryAfter };
+    } catch (error) {
+      return { provider: name, ok: false, status: null, latencyMs: Date.now() - started,
+        error: error instanceof Error ? error.name : "request failed" };
+    }
+  };
+
+  const adsb = probe("adsb.lol", () => fetchProvider(fetcher,
+    `https://api.adsb.lol/v2/point/${device.latitude}/${device.longitude}/${radiusNm}`));
+  const openSky = probe("opensky", async () => {
+    const token = await getOpenSkyToken(env, fetcher);
+    return fetchProvider(fetcher, `https://opensky-network.org/api/states/all?${params}`,
+      { headers: { Authorization: `Bearer ${token}` } });
+  });
+  return json({ generatedAt: new Date().toISOString(), providers: await Promise.all([adsb, openSky]) }, 200,
+    { "Cache-Control": "no-store" });
 }
 
 // A display owner can add a passkey only from an already-paired configuration
