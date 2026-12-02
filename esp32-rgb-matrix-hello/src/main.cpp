@@ -1926,7 +1926,10 @@ void drawRotationIndicator() {
   const uint8_t pipCount = min<uint8_t>(routeCount, kMaxRoutableFlights);
   const uint8_t activePip = rotationIndicatorPipForRoute(routeIndex);
   for (uint8_t pip = 0; pip < pipCount; ++pip) {
-    const bool stableActive = !rotationPipTransitionActive && pip == activePip;
+    // The current card owns a full-brightness dot for its entire scene,
+    // including its drop-out. The moving bubble is additive; it must never
+    // temporarily demote the active dot to the inactive preview brightness.
+    const bool stableActive = pip == activePip;
     const IndicatorRgb pipBrand = rotationIndicatorRgb(routes[pip]);
     // Dots alone get the stronger inactive preview; the two progress bars
     // deliberately retain their established resting brightness.
