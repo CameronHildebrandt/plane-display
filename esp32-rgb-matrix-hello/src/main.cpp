@@ -1828,6 +1828,74 @@ IndicatorRgb rotationIndicatorRgb(const Route& route) {
   return color;
 }
 
+// Unlike a dot, the bar uses white for an unknown operator. Return the
+// separate flag so a legitimate brand colour can never be mistaken for the
+// fallback.
+IndicatorRgb progressIndicatorRgb(const Route& route, bool& hasBrand) {
+  IndicatorRgb color = {};
+  operatorBrandRgb(route, color.red, color.green, color.blue);
+  hasBrand = color.red || color.green || color.blue;
+  return hasBrand ? color : kProgressWhite;
+}
+
+void rgbToHsv(const IndicatorRgb& rgb, float& hue, float& saturation, float& value) {
+  const float red = rgb.red / 255.0f;
+  const float green = rgb.green / 255.0f;
+  const float blue = rgb.blue / 255.0f;
+  const float maximum = max(red, max(green, blue));
+  const float minimum = min(red, min(green, blue));
+  const float delta = maximum - minimum;
+  value = maximum;
+  saturation = maximum == 0.0f ? 0.0f : delta / maximum;
+  if (delta == 0.0f) hue = 0.0f;
+  else if (maximum == red) hue = fmodf((green - blue) / delta, 6.0f) / 6.0f;
+  else if (maximum == green) hue = ((blue - red) / delta + 2.0f) / 6.0f;
+  else hue = ((red - green) / delta + 4.0f) / 6.0f;
+  if (hue < 0.0f) hue += 1.0f;
+}
+
+IndicatorRgb hsvToRgb(float hue, float saturation, float value) {
+  hue -= floorf(hue);
+  const float chroma = value * saturation;
+  const float sector = hue * 6.0f;
+  const float secondary = chroma * (1.0f - fabsf(fmodf(sector, 2.0f) - 1.0f));
+  float red = 0.0f, green = 0.0f, blue = 0.0f;
+  if (sector < 1.0f) { red = chroma; green = secondary; }
+  else if (sector < 2.0f) { red = secondary; green = chroma; }
+  else if (sector < 3.0f) { green = chroma; blue = secondary; }
+  else if (sector < 4.0f) { green = secondary; blue = chroma; }
+  else if (sector < 5.0f) { red = secondary; blue = chroma; }
+  else { red = chroma; blue = secondary; }
+  const float match = value - chroma;
+  return { static_cast<uint8_t>(roundf((red + match) * 255.0f)),
+           static_cast<uint8_t>(roundf((green + match) * 255.0f)),
+           static_cast<uint8_t>(roundf((blue + match) * 255.0f)) };
+}
+
+IndicatorRgb interpolateProgressRgb(const IndicatorRgb& from, bool fromIsBrand,
+                                    const IndicatorRgb& to, bool toIsBrand, float progress) {
+  progress = constrain(progress, 0.0f, 1.0f);
+  // A white endpoint deliberately fades in RGB. This makes the no-brand
+  // fallback feel like a clean light fade rather than inventing a hue.
+  if (!fromIsBrand || !toIsBrand) {
+    return { static_cast<uint8_t>(roundf(from.red + (to.red - from.red) * progress)),
+             static_cast<uint8_t>(roundf(from.green + (to.green - from.green) * progress)),
+             static_cast<uint8_t>(roundf(from.blue + (to.blue - from.blue) * progress)) };
+  }
+  float fromHue, fromSaturation, fromValue;
+  float toHue, toSaturation, toValue;
+  rgbToHsv(from, fromHue, fromSaturation, fromValue);
+  rgbToHsv(to, toHue, toSaturation, toValue);
+  float hueDelta = toHue - fromHue;
+  if (hueDelta > 0.5f) hueDelta -= 1.0f;
+  if (hueDelta < -0.5f) hueDelta += 1.0f;
+  // Keep the middle of a brand-to-brand handoff saturated rather than taking
+  // an RGB shortcut through grey.
+  return hsvToRgb(fromHue + hueDelta * progress,
+                  max(fromSaturation, toSaturation),
+                  fromValue + (toValue - fromValue) * progress);
+}
+
 void drawRotationIndicator() {
   if (routeCount == 0 || !showingFlightPage()) return;
   constexpr int16_t x = 1;
@@ -1835,11 +1903,22 @@ void drawRotationIndicator() {
   // bundle from the route-progress tracker on the final row (63).
   constexpr int16_t y = kPanelHeight - 2 - kRotationIndicatorHeight;
   const uint16_t black = matrix.color565(0, 0, 0);
-  const uint16_t brightBrand = visibleColor(kProgressWhite.red, kProgressWhite.green, kProgressWhite.blue);
+  bool currentHasBrand = false;
+  const IndicatorRgb currentBrand = progressIndicatorRgb(routes[routeIndex], currentHasBrand);
+  IndicatorRgb activeBrand = currentBrand;
+  if (letterTransitionActive && letterTransitionRouteIndex < routeCount) {
+    bool nextHasBrand = false;
+    const IndicatorRgb nextBrand = progressIndicatorRgb(routes[letterTransitionRouteIndex], nextHasBrand);
+    const float transition = static_cast<float>(min(millis() - letterTransitionStartMillis,
+                                                     kIndicatorTransitionMillis)) /
+                             kIndicatorTransitionMillis;
+    activeBrand = interpolateProgressRgb(currentBrand, currentHasBrand, nextBrand, nextHasBrand, transition);
+  }
+  const uint16_t brightBrand = visibleColor(activeBrand.red, activeBrand.green, activeBrand.blue);
   // Preserve the indicator's existing roughly 10% resting brightness.
-  const uint8_t dimRed = static_cast<uint8_t>(kProgressWhite.red / 10);
-  const uint8_t dimGreen = static_cast<uint8_t>(kProgressWhite.green / 10);
-  const uint8_t dimBlue = static_cast<uint8_t>(kProgressWhite.blue / 10);
+  const uint8_t dimRed = static_cast<uint8_t>(activeBrand.red / 10);
+  const uint8_t dimGreen = static_cast<uint8_t>(activeBrand.green / 10);
+  const uint8_t dimBlue = static_cast<uint8_t>(activeBrand.blue / 10);
   matrix.fillRect(x, y, kRotationIndicatorWidth, kRotationIndicatorHeight, black);
 
   // Keep the original 1px gap through 16 aircraft. Above that, fit each of
@@ -1894,9 +1973,9 @@ void drawRotationIndicator() {
   const float completed = completion * kRotationIndicatorWidth;
   for (uint8_t column = 0; column < kRotationIndicatorWidth; ++column) {
     const float level = constrain(completed - column, 0.0f, 1.0f);
-    const uint8_t red = static_cast<uint8_t>(dimRed + (kProgressWhite.red - dimRed) * level);
-    const uint8_t green = static_cast<uint8_t>(dimGreen + (kProgressWhite.green - dimGreen) * level);
-    const uint8_t blue = static_cast<uint8_t>(dimBlue + (kProgressWhite.blue - dimBlue) * level);
+    const uint8_t red = static_cast<uint8_t>(dimRed + (activeBrand.red - dimRed) * level);
+    const uint8_t green = static_cast<uint8_t>(dimGreen + (activeBrand.green - dimGreen) * level);
+    const uint8_t blue = static_cast<uint8_t>(dimBlue + (activeBrand.blue - dimBlue) * level);
     matrix.drawPixel(x + column, y + 3, visibleColor(red, green, blue));
   }
 }
