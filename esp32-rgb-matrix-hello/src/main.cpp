@@ -1808,8 +1808,14 @@ struct IndicatorRgb {
   uint8_t blue;
 };
 
-// A dot previews its own airline, while the elapsed bar belongs to the
-// current card. Unknown operators retain the established pink fallback.
+// The display-progress bar's established accent. Keeping this explicit lets
+// airline-coloured pips remain legible without making the overall timeline
+// visually noisy. Hex: #C21F5B.
+constexpr IndicatorRgb kProgressPink = {194, 31, 91};
+constexpr IndicatorRgb kUnknownOperatorGrey = {160, 160, 160};
+
+// A dot previews its own airline. Neutral grey keeps unknown operators quiet
+// so the coloured brands are immediately recognisable.
 IndicatorRgb rotationIndicatorRgb(const Route& route) {
   IndicatorRgb color = {};
   uint8_t& red = color.red;
@@ -1817,68 +1823,9 @@ IndicatorRgb rotationIndicatorRgb(const Route& route) {
   uint8_t& blue = color.blue;
   operatorBrandRgb(route, red, green, blue);
   if (red == 0 && green == 0 && blue == 0) {
-    red = 194;
-    green = 31;
-    blue = 91;
+    return kUnknownOperatorGrey;
   }
   return color;
-}
-
-void rgbToHsv(const IndicatorRgb& rgb, float& hue, float& saturation, float& value) {
-  const float red = rgb.red / 255.0f;
-  const float green = rgb.green / 255.0f;
-  const float blue = rgb.blue / 255.0f;
-  const float maximum = max(red, max(green, blue));
-  const float minimum = min(red, min(green, blue));
-  const float delta = maximum - minimum;
-  value = maximum;
-  saturation = maximum == 0.0f ? 0.0f : delta / maximum;
-  if (delta == 0.0f) {
-    hue = 0.0f;
-  } else if (maximum == red) {
-    hue = fmodf((green - blue) / delta, 6.0f) / 6.0f;
-  } else if (maximum == green) {
-    hue = ((blue - red) / delta + 2.0f) / 6.0f;
-  } else {
-    hue = ((red - green) / delta + 4.0f) / 6.0f;
-  }
-  if (hue < 0.0f) hue += 1.0f;
-}
-
-IndicatorRgb hsvToRgb(float hue, float saturation, float value) {
-  hue = hue - floorf(hue);
-  const float chroma = value * saturation;
-  const float sector = hue * 6.0f;
-  const float secondary = chroma * (1.0f - fabsf(fmodf(sector, 2.0f) - 1.0f));
-  float red = 0.0f, green = 0.0f, blue = 0.0f;
-  if (sector < 1.0f) { red = chroma; green = secondary; }
-  else if (sector < 2.0f) { red = secondary; green = chroma; }
-  else if (sector < 3.0f) { green = chroma; blue = secondary; }
-  else if (sector < 4.0f) { green = secondary; blue = chroma; }
-  else if (sector < 5.0f) { red = secondary; blue = chroma; }
-  else { red = chroma; blue = secondary; }
-  const float match = value - chroma;
-  return {
-    static_cast<uint8_t>(roundf((red + match) * 255.0f)),
-    static_cast<uint8_t>(roundf((green + match) * 255.0f)),
-    static_cast<uint8_t>(roundf((blue + match) * 255.0f))
-  };
-}
-
-// Interpolate hue on the shortest arc of the colour wheel. Unlike linear RGB
-// blending, this never takes two saturated airline colours through grey.
-IndicatorRgb interpolateIndicatorRgb(const IndicatorRgb& from, const IndicatorRgb& to, float progress) {
-  progress = constrain(progress, 0.0f, 1.0f);
-  float fromHue, fromSaturation, fromValue;
-  float toHue, toSaturation, toValue;
-  rgbToHsv(from, fromHue, fromSaturation, fromValue);
-  rgbToHsv(to, toHue, toSaturation, toValue);
-  float hueDelta = toHue - fromHue;
-  if (hueDelta > 0.5f) hueDelta -= 1.0f;
-  if (hueDelta < -0.5f) hueDelta += 1.0f;
-  return hsvToRgb(fromHue + hueDelta * progress,
-                  fromSaturation + (toSaturation - fromSaturation) * progress,
-                  fromValue + (toValue - fromValue) * progress);
 }
 
 void drawRotationIndicator() {
@@ -1888,20 +1835,11 @@ void drawRotationIndicator() {
   // bundle from the route-progress tracker on the final row (63).
   constexpr int16_t y = kPanelHeight - 2 - kRotationIndicatorHeight;
   const uint16_t black = matrix.color565(0, 0, 0);
-  const IndicatorRgb outgoingBrand = rotationIndicatorRgb(routes[routeIndex]);
-  IndicatorRgb activeBrand = outgoingBrand;
-  if (letterTransitionActive && letterTransitionRouteIndex < routeCount) {
-    const float transition = static_cast<float>(min(millis() - letterTransitionStartMillis,
-                                                     kIndicatorTransitionMillis)) /
-                             kIndicatorTransitionMillis;
-    activeBrand = interpolateIndicatorRgb(outgoingBrand,
-        rotationIndicatorRgb(routes[letterTransitionRouteIndex]), transition);
-  }
-  const uint16_t brightBrand = visibleColor(activeBrand.red, activeBrand.green, activeBrand.blue);
+  const uint16_t brightBrand = visibleColor(kProgressPink.red, kProgressPink.green, kProgressPink.blue);
   // Match the existing pink indicator's roughly 10% resting brightness.
-  const uint8_t dimRed = static_cast<uint8_t>(activeBrand.red / 10);
-  const uint8_t dimGreen = static_cast<uint8_t>(activeBrand.green / 10);
-  const uint8_t dimBlue = static_cast<uint8_t>(activeBrand.blue / 10);
+  const uint8_t dimRed = static_cast<uint8_t>(kProgressPink.red / 10);
+  const uint8_t dimGreen = static_cast<uint8_t>(kProgressPink.green / 10);
+  const uint8_t dimBlue = static_cast<uint8_t>(kProgressPink.blue / 10);
   matrix.fillRect(x, y, kRotationIndicatorWidth, kRotationIndicatorHeight, black);
 
   // Keep the original 1px gap through 16 aircraft. Above that, fit each of
@@ -1911,7 +1849,9 @@ void drawRotationIndicator() {
   for (uint8_t pip = 0; pip < pipCount; ++pip) {
     const bool stableActive = !rotationPipTransitionActive && pip == activePip;
     const IndicatorRgb pipBrand = rotationIndicatorRgb(routes[pip]);
-    const uint8_t brightness = stableActive ? 255 : 26;
+    // Dots alone get the stronger inactive preview; the two progress bars
+    // deliberately retain their established resting brightness.
+    const uint8_t brightness = stableActive ? 255 : 52;
     matrix.drawPixel(x + rotationIndicatorPipOffset(pip), y + 1,
                      visibleColor(static_cast<uint8_t>(pipBrand.red * brightness / 255),
                                   static_cast<uint8_t>(pipBrand.green * brightness / 255),
@@ -1954,9 +1894,9 @@ void drawRotationIndicator() {
   const float completed = completion * kRotationIndicatorWidth;
   for (uint8_t column = 0; column < kRotationIndicatorWidth; ++column) {
     const float level = constrain(completed - column, 0.0f, 1.0f);
-    const uint8_t red = static_cast<uint8_t>(dimRed + (activeBrand.red - dimRed) * level);
-    const uint8_t green = static_cast<uint8_t>(dimGreen + (activeBrand.green - dimGreen) * level);
-    const uint8_t blue = static_cast<uint8_t>(dimBlue + (activeBrand.blue - dimBlue) * level);
+    const uint8_t red = static_cast<uint8_t>(dimRed + (kProgressPink.red - dimRed) * level);
+    const uint8_t green = static_cast<uint8_t>(dimGreen + (kProgressPink.green - dimGreen) * level);
+    const uint8_t blue = static_cast<uint8_t>(dimBlue + (kProgressPink.blue - dimBlue) * level);
     matrix.drawPixel(x + column, y + 3, visibleColor(red, green, blue));
   }
 }
@@ -2438,7 +2378,8 @@ void playBootAnimation() {
     const float nextPurple = bootChevronProgress(elapsed, kBootChevronStaggerMillis * 2);
     drawBootChevronLeadingEdge(redProgress, nextRed, visibleColor(105, 12, 26));
     drawBootChevronLeadingEdge(blueProgress, nextBlue, visibleColor(22, 64, 190));
-    drawBootChevronLeadingEdge(purpleProgress, nextPurple, visibleColor(178, 42, 220));
+    drawBootChevronLeadingEdge(purpleProgress, nextPurple,
+                               visibleColor(kProgressPink.red, kProgressPink.green, kProgressPink.blue));
     redProgress = nextRed;
     blueProgress = nextBlue;
     purpleProgress = nextPurple;
@@ -2446,7 +2387,8 @@ void playBootAnimation() {
   }
   // Finish the final sub-frame by painting only the remaining leading edge,
   // then overlay the name on the background already drawn by the chevrons.
-  drawBootChevronLeadingEdge(purpleProgress, 1.0f, visibleColor(178, 42, 220));
+  drawBootChevronLeadingEdge(purpleProgress, 1.0f,
+                             visibleColor(kProgressPink.red, kProgressPink.green, kProgressPink.blue));
   drawBootHoldText();
   bootTransitionPending = true;
 }
