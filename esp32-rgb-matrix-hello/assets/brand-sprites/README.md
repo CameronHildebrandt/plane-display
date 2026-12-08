@@ -4,18 +4,19 @@ Edit the transparent, full-colour PNGs in this folder. The filenames are used
 by the neighbouring `brand-sprites.json` catalog, for example:
 
 ```json
-"WJA": {"fullName": "WestJet", "brandColor": "#00AAA6", "logo": "westjet.png", "aliases": ["WS"]}
+"WJA": {"fullName": "WestJet", "brandColor": "#00AAA6", "logo": "westjet.png"},
+"WS": {"fullName": "WestJet", "brandColor": "#00AAA6", "logo": "westjet.png"}
 ```
 
 PNG artwork must be 32×32 or 33×33 pixels. Alpha transparency and all RGB
 colours are preserved; the 33×33 format can use the extra pixel for a centred
-design. Multiple codes may share a PNG. Add optional `aliases` for other
-callsign prefixes, and `tailNumbers` for aircraft whose registration should
-take priority over their callsign.
+design. Give each callsign prefix its own row; multiple rows may share a PNG.
+Add `tailNumbers` for aircraft whose registration should take priority over
+their callsign.
 
 For a group that has no callsign prefix, start its key with `@`, such as
 `"@AHS"`. These reserved keys are matched **only** through `tailNumbers` and
-cannot claim airline codes or aliases. You can add as many such groups as
+cannot claim airline codes. You can add as many such groups as
 needed; regular airline codes such as `"AHS"` remain available separately.
 
 PlatformIO regenerates `include/brand-sprites/<same-name>.h` and

@@ -23,7 +23,7 @@ class BrandSpriteTests(unittest.TestCase):
             for file in (directory / "sprites").glob("*.h"):
                 self.assertEqual(file.read_bytes(), (ROOT / "include/brand-sprites" / file.name).read_bytes(), file.name)
 
-    def test_generated_lookup_preserves_aliases_overrides_and_unknowns(self):
+    def test_generated_lookup_preserves_prefixes_overrides_and_unknowns(self):
         compiler = shutil.which("c++")
         if not compiler:
             self.skipTest("A C++ compiler is required")
@@ -38,7 +38,7 @@ class BrandSpriteTests(unittest.TestCase):
             assert(westjet && strcmp(westjet->fullName, "WestJet") == 0);
             assert(encore && strcmp(encore->fullName, "WestJet Encore") == 0);
             assert(westjet->sprite == encore->sprite);
-            assert(strcmp(resolveBrand("", "WS1", "")->code, "WJA") == 0);
+            assert(strcmp(resolveBrand("", "WS1", "")->code, "WS") == 0);
             assert(strcmp(resolveBrand("WEN", "WS1", "")->code, "WEN") == 0);
             assert(strcmp(resolveBrand("", "ACA1", "")->code, "ACA") == 0);
             assert(strcmp(resolveBrand("CWA", "WJA1164", "")->code, "WJA") == 0);
@@ -47,8 +47,10 @@ class BrandSpriteTests(unittest.TestCase):
             assert(strcmp(resolveBrand("CWA", "CGLUN", "")->code, "@AHS") == 0);
             assert(resolveBrand("AHS", "AHS1", "") == nullptr);
             assert(strcmp(resolveBrand("", "CFC3422", "330004")->code, "CFC") == 0);
-            assert(strcmp(resolveBrand("", "STAR1", "")->code, "STA") == 0);
-            assert(strcmp(resolveBrand("", "RCH1", "")->code, "USM") == 0);
+            assert(strcmp(resolveBrand("", "STAR1", "")->code, "STAR") == 0);
+            assert(resolveBrand("STA", "STA123", "") == nullptr);
+            assert(strcmp(resolveBrand("", "RCH1", "")->code, "RCH") == 0);
+            assert(resolveBrand("", "RCH1", "")->sprite == resolveBrand("", "USM1", "")->sprite);
             assert(resolveBrand("", "UNKNOWN1", "") == nullptr);
           }
         '''
@@ -76,7 +78,10 @@ class BrandSpriteTests(unittest.TestCase):
             self.assertIn("0, 0, 42, 0, 1, 0, 42, 1", output)
             brands["BBB"] = {"fullName": "Other", "brandColor": "#123456", "logo": "test.png", "aliases": ["AAA"]}
             mapping.write_text(json.dumps(brands))
-            with self.assertRaisesRegex(ValueError, "Duplicate brand alias"):
+            with self.assertRaisesRegex(ValueError, "unsupported field"):
+                generator.compile_catalog(mapping, sprite_dir, directory / "out", directory / "registry.h")
+            mapping.write_text('{"AAA": {}, "AAA": {}}')
+            with self.assertRaisesRegex(ValueError, "Duplicate catalog key AAA"):
                 generator.compile_catalog(mapping, sprite_dir, directory / "out", directory / "registry.h")
 
     def test_multiple_tail_only_groups_do_not_claim_airline_codes(self):
@@ -120,10 +125,10 @@ class BrandSpriteTests(unittest.TestCase):
             del catalog["AHS"]
             mapping.write_text(json.dumps(catalog))
             generator.compile_catalog(mapping, sprites, include / "brand-sprites", include / "brand_sprites.h")
-            self.assertIn("constexpr size_t kBrandAliasCount = 0;", (include / "brand_sprites.h").read_text())
+            self.assertIn("constexpr size_t kBrandPrefixCount = 0;", (include / "brand_sprites.h").read_text())
             catalog["@AHS"]["aliases"] = ["AHS"]
             mapping.write_text(json.dumps(catalog))
-            with self.assertRaisesRegex(ValueError, "cannot have aliases"):
+            with self.assertRaisesRegex(ValueError, "unsupported field"):
                 generator.compile_catalog(mapping, sprites, include / "brand-sprites", include / "brand_sprites.h")
 
 

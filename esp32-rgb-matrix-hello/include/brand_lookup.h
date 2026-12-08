@@ -21,5 +21,5 @@ struct BrandDefinition {
   const BrandSprite* sprite;
 };
 
-struct BrandAlias { const char* prefix; uint16_t brandIndex; };
+struct BrandPrefix { const char* prefix; uint16_t brandIndex; };
 struct BrandTail { const char* registration; uint16_t brandIndex; };

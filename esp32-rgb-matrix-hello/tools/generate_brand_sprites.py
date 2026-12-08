@@ -20,17 +20,26 @@ def write_if_changed(path, text):
         path.write_text(text, encoding="utf-8")
 
 
+def unique_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"Duplicate catalog key {key}")
+        result[key] = value
+    return result
+
+
 def compile_catalog(mapping, sprite_dir, output_dir, registry):
-    brands = json.loads(mapping.read_text(encoding="utf-8"))
+    brands = json.loads(mapping.read_text(encoding="utf-8"), object_pairs_hook=unique_object)
     if not isinstance(brands, dict) or not brands:
         raise ValueError("Brand catalog must be a non-empty object")
-    sprites, aliases, tails = {}, {}, {}
+    sprites, prefixes, tails = {}, {}, {}
     ordered = sorted(brands.items())
     for index, (code, entry) in enumerate(ordered):
         tail_only = bool(re.fullmatch(r"@[A-Z0-9_]{1,24}", code))
         if not (tail_only or re.fullmatch(r"[A-Z0-9]{2,6}", code)) or not isinstance(entry, dict):
             raise ValueError(f"Invalid brand code or entry: {code!r}")
-        if set(entry) - {"fullName", "brandColor", "logo", "aliases", "tailNumbers"}:
+        if set(entry) - {"fullName", "brandColor", "logo", "tailNumbers"}:
             raise ValueError(f"{code}: unsupported field")
         name, color, logo = entry.get("fullName"), entry.get("brandColor"), entry.get("logo")
         if not isinstance(name, str) or not name.strip() or len(name) > 100 or any(ord(c) < 32 for c in name):
@@ -40,17 +49,12 @@ def compile_catalog(mapping, sprite_dir, output_dir, registry):
         if not isinstance(logo, str) or not re.fullmatch(r"[a-z][a-z0-9_]*\.png", logo):
             raise ValueError(f"{code}: logo must be a PNG filename, without a path")
         sprites[logo] = None
-        for field in ("aliases", "tailNumbers"):
-            if not isinstance(entry.get(field, []), list):
-                raise ValueError(f"{code}: {field} must be a list")
-        if tail_only and (entry.get("aliases") or not entry.get("tailNumbers")):
-            raise ValueError(f"{code}: tail-only entries require tailNumbers and cannot have aliases")
-        for alias in ([] if tail_only else [code, *entry.get("aliases", [])]):
-            if not isinstance(alias, str) or not re.fullmatch(r"[A-Z0-9]{2,6}", alias):
-                raise ValueError(f"{code}: invalid callsign alias {alias!r}")
-            if alias in aliases:
-                raise ValueError(f"Duplicate brand alias {alias}")
-            aliases[alias] = index
+        if not isinstance(entry.get("tailNumbers", []), list):
+            raise ValueError(f"{code}: tailNumbers must be a list")
+        if tail_only and not entry.get("tailNumbers"):
+            raise ValueError(f"{code}: tail-only entries require tailNumbers")
+        if not tail_only:
+            prefixes[code] = index
         for tail in entry.get("tailNumbers", []):
             if not isinstance(tail, str) or not re.fullmatch(r"[A-Z0-9-]{2,12}", tail):
                 raise ValueError(f"{code}: invalid tail number {tail!r}")
@@ -92,11 +96,11 @@ def compile_catalog(mapping, sprite_dir, output_dir, registry):
         color = entry["brandColor"]
         rgb = [int(color[i:i+2], 16) for i in (1, 3, 5)]
         lines += [f'  {{{json.dumps(code)}, {json.dumps(entry["fullName"])}, {{{rgb[0]}, {rgb[1]}, {rgb[2]}}}, &kBrandSprite_{Path(entry["logo"]).stem}}},']
-    lines += ["};", "constexpr size_t kBrandDefinitionCount = sizeof(kBrandDefinitions) / sizeof(kBrandDefinitions[0]);", "", "constexpr BrandAlias kBrandAliases[] PROGMEM = {"]
-    lines += [f'  {{{json.dumps(alias)}, {index}}},' for alias, index in sorted(aliases.items(), key=lambda item: (-len(item[0]), item[0]))]
-    if not aliases:
+    lines += ["};", "constexpr size_t kBrandDefinitionCount = sizeof(kBrandDefinitions) / sizeof(kBrandDefinitions[0]);", "", "constexpr BrandPrefix kBrandPrefixes[] PROGMEM = {"]
+    lines += [f'  {{{json.dumps(prefix)}, {index}}},' for prefix, index in sorted(prefixes.items(), key=lambda item: (-len(item[0]), item[0]))]
+    if not prefixes:
         lines += ['  {"", 0},']
-    lines += ["};", f"constexpr size_t kBrandAliasCount = {len(aliases)};", "", "constexpr BrandTail kBrandTails[] PROGMEM = {"]
+    lines += ["};", f"constexpr size_t kBrandPrefixCount = {len(prefixes)};", "", "constexpr BrandTail kBrandTails[] PROGMEM = {"]
     lines += [f'  {{{json.dumps(tail)}, {index}}},' for tail, index in sorted(tails.items())]
     # C++ does not permit a portable empty array; the sentinel is never matched.
     if not tails:

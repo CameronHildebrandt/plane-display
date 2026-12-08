@@ -28,25 +28,25 @@ inline const BrandDefinition* resolveBrand(const char* operatorCode, const char*
   // shorter ticket prefixes (such as WS), keep the more specific operator
   // code so WestJet Encore is not mistaken for WestJet.
   if (callsign && *callsign) {
-    for (size_t i = 0; i < kBrandAliasCount; ++i) {
-      const size_t length = strlen(kBrandAliases[i].prefix);
-      if (length >= 3 && strncmp(callsign, kBrandAliases[i].prefix, length) == 0 &&
+    for (size_t i = 0; i < kBrandPrefixCount; ++i) {
+      const size_t length = strlen(kBrandPrefixes[i].prefix);
+      if (length >= 3 && strncmp(callsign, kBrandPrefixes[i].prefix, length) == 0 &&
           (!callsign[length] || isdigit(static_cast<unsigned char>(callsign[length])))) {
-        return &kBrandDefinitions[kBrandAliases[i].brandIndex];
+        return &kBrandDefinitions[kBrandPrefixes[i].brandIndex];
       }
     }
   }
   if (operatorCode && *operatorCode) {
-    for (size_t i = 0; i < kBrandAliasCount; ++i) {
-      if (strcmp(operatorCode, kBrandAliases[i].prefix) == 0) return &kBrandDefinitions[kBrandAliases[i].brandIndex];
+    for (size_t i = 0; i < kBrandPrefixCount; ++i) {
+      if (strcmp(operatorCode, kBrandPrefixes[i].prefix) == 0) return &kBrandDefinitions[kBrandPrefixes[i].brandIndex];
     }
   }
   if (callsign && *callsign) {
-    for (size_t i = 0; i < kBrandAliasCount; ++i) {
-      const size_t length = strlen(kBrandAliases[i].prefix);
-      if (length < 3 && strncmp(callsign, kBrandAliases[i].prefix, length) == 0 &&
+    for (size_t i = 0; i < kBrandPrefixCount; ++i) {
+      const size_t length = strlen(kBrandPrefixes[i].prefix);
+      if (length < 3 && strncmp(callsign, kBrandPrefixes[i].prefix, length) == 0 &&
           (!callsign[length] || isdigit(static_cast<unsigned char>(callsign[length])))) {
-        return &kBrandDefinitions[kBrandAliases[i].brandIndex];
+        return &kBrandDefinitions[kBrandPrefixes[i].brandIndex];
       }
     }
   }
