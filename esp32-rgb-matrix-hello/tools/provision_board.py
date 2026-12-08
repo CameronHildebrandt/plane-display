@@ -199,10 +199,14 @@ def main():
             if not re.fullmatch(r"[A-Za-z0-9_-]{43}", state["key"]):
                 raise RuntimeError("Recovery credential has an invalid format")
         else:
-            chip_command(port, "read-flash", hex(NVS_OFFSET), hex(NVS_SIZE), directory / "original-nvs.bin", capture=True)
-            original = (directory / "original-nvs.bin").read_bytes()
-            if len(original) != NVS_SIZE or any(b != 0xff for b in original):
-                raise RuntimeError("The board already contains settings; refusing to overwrite its identity")
+            # esptool compares the flash digest on the device. Do not read back
+            # NVS: a previously used board may contain Wi-Fi credentials.
+            blank = directory / "blank-nvs.bin"
+            blank.write_bytes(b"\xff" * NVS_SIZE)
+            try:
+                chip_command(port, "verify-flash", hex(NVS_OFFSET), blank, capture=True)
+            except subprocess.CalledProcessError as error:
+                raise RuntimeError("NVS is not verified blank; refusing to overwrite this board") from error
             state = create_state(args.version, args.name, args.latitude, args.longitude, args.radius_km, mac)
             state_path.write_text(json.dumps(state))
             os.chmod(state_path, 0o600)

@@ -1,5 +1,6 @@
 import importlib.util
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -17,8 +18,9 @@ class ProvisionSafetyTests(unittest.TestCase):
 
     def test_nonblank_board_is_never_registered_or_flashed(self):
         def fake_chip(port, *args, **kwargs):
-            self.assertEqual(args[0], "read-flash")
-            Path(args[-1]).write_bytes(b"\x00" * provision.NVS_SIZE)
+            self.assertEqual(args[0], "verify-flash")
+            self.assertEqual(Path(args[-1]).read_bytes(), b"\xff" * provision.NVS_SIZE)
+            raise subprocess.CalledProcessError(1, "verify-flash")
 
         args = ["provision_board.py", "--version", "0.14"]
         with mock.patch.object(sys, "argv", args), \
@@ -28,7 +30,7 @@ class ProvisionSafetyTests(unittest.TestCase):
              mock.patch.object(provision, "board_mac", return_value="00:11:22:33:44:55"), \
              mock.patch.object(provision, "chip_command", side_effect=fake_chip) as chip, \
              mock.patch.object(provision, "database") as database:
-            with self.assertRaisesRegex(RuntimeError, "already contains settings"):
+            with self.assertRaisesRegex(RuntimeError, "not verified blank"):
                 provision.main()
             database.assert_not_called()
             self.assertEqual(chip.call_count, 1)
