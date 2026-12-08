@@ -1,0 +1,6 @@
+.DS_Store
+screenlog.*
+
+# Local artifacts; the display library is fetched at the revision in platformio.ini.
+esp32-rgb-matrix-hello/lib/ESP32-HUB75-MatrixPanel-DMA/
+esp32-rgb-matrix-hello/include/backend_trust_anchor.h

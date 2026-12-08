@@ -1,0 +1,46 @@
+# Matter display foundation
+
+> Historical planning notes from 6 December 2026. These describe a proposed
+> Matter implementation, not the behavior or configuration of the current
+> production firmware. Revalidate the details before using them.
+
+Implementation handoff, 6 December 2026. Target hardware is the Waveshare ESP32-S3-RGB-Matrix driving two chained 64×64 FM6126A panels. Start from the current plane renderer in `esp32-rgb-matrix-hello/src/main.cpp`. Use commit `4824b1e` on `codex/matter-investigation-snapshot` for previous hardware findings. Preserve subsequent renderer, sprite, backend, and working-tree changes.
+
+## Approved user acceptance criteria
+
+| Situation | Expected result |
+|---|---|
+| First boot | Show a locally generated Matter setup QR. A phone commissions over BLE and supplies Wi-Fi. Flight HTTPS uses that same station. No second Wi-Fi prompt or location step. |
+| No committed credentials | Short BOOT alternates Matter QR and the functional captive-portal setup page. A controlled reboot between modes and after pairing is acceptable. A later one-shot boot flag may skip the startup animation on intentional reboots. |
+| Committed credentials from either route | Default to planes. Short BOOT toggles planes and configuration QR, including during an outage. Hide Matter pairing even on portal-only devices. Later Matter enrollment is deferred. |
+| Long BOOT | Reserve a hold gesture on every screen, including while dark. A hold consumes the short press. Reset-flow implementation is separate. Release BOOT before a deliberate restart because GPIO0 is a boot strap. |
+| Tracking location | With no user override, query the centre of Toronto Pearson (YYZ) with a 25 km radius. A later saved location takes precedence. |
+| Matter controls | One dimmable light supplies on/off and brightness. Two sensor endpoints expose onboard SHTC3 temperature and relative humidity. After every restart, visibly power on at full brightness and synchronize both Matter light attributes once restored. Subsequent commands take effect normally. |
+| Flight polling | Effective visibility is on AND brightness above zero. Pause flight polling while dark. On transition to visible, immediately request fresh flights and restart the 60-second cadence. Ordinary nonzero slider adjustments do not restart polling. On remains dark if level is zero. Sensors and Matter remain reachable while dark. |
+| Display quality | Normal plane animations deliver a fresh frame every 33⅓ ms at 30 fps. Preserve current eight-bitplane quality and internal scan buffers. Lower plane colour depth requires a new decision. Pairing may favour Matter while a readable static QR remains visible. |
+| OTA | Internet pull OTA covers the complete application, all airplane sprites, and all airline sprites. A visible update screen and reboot are acceptable. Portal-provisioned units receive the same updates. |
+
+## Foundation and ownership
+
+1. **Panel and renderer.** Reserve internal DMA rows and descriptors first, verify allocation, then show a local screen before networking. One render task owns all panel writes. Use absolute frame deadlines and bounded work, with no TLS, JSON parsing, I²C, NVS writes, or blocking HTTP/serial calls on the frame path. Start with the existing single scan buffer and check for tearing. A low-depth internal QR-only configuration is available if commissioning needs more heap.
+2. **Provisioning and navigation.** Track committed station credentials, commissioned fabric, and current IP connectivity independently. One Wi-Fi station serves provisioning, the plane client, and OTA. Treat credentials supplied during a pending Matter transaction as provisional until commissioning completes. Keep AP/DNS/portal and BLE commissioning mutually exclusive. Release commissioning-only resources before normal flight operation. A dismissed pairing, bad password, or reboot mid-setup must leave a usable setup route.
+3. **Matter and sensors.** Callbacks publish desired light state to a synchronized mailbox. Coalesce slider updates, apply the final state promptly, and reconcile physical state and controller attributes. Do not persist each slider tick. Sample the SHTC3 in a worker (initial target every five seconds), honour subscription intervals, and report missing readings as unavailable. BOOT can always reveal a readable configuration or recovery screen.
+4. **Flight service.** Give flight freshness priority among routine HTTPS jobs. Stream bounded responses into PSRAM, parse off the render task, and publish complete immutable snapshots. Keep the hot scene data internal. Track sample age and expire stale aircraft. Allow one flight request in flight. If waking during an old request, ensure a fresh wake request is serviced without overlapping TLS handshakes. If offline, keep that request pending until IP returns. Back off and recover network failures without rebooting the panel.
+5. **Updates and future display applications.** The common firmware owns panel timing, BOOT, connectivity, Matter identity, light/sensors, configuration, and OTA. The plane application owns its data source, scenes, sprites, tracking location, and freshness policy. Bundle code and art in one versioned image initially. A future display application can reuse the platform and release pipeline.
+
+## Hardware budget and traps
+
+- At 128×64 and eight bitplanes the single scan payload is 128 × 32 row pairs × 8 × 2 bytes = **64 KiB**, plus descriptors and bookkeeping. A second scan buffer doubles payload. Two-bitplane QR mode costs 16 KiB. Keep scanout internal in both modes. The driver allocates by row. Measure total, minimum free, and largest block for internal/DMA-capable heap and verify actual pointer placement.
+- The cached linker map shows a 16 KiB flight-response buffer and three 3,440-byte route arrays. The HTTP path also holds a temporary response string. Recover cold allocations and bound handshake concurrency before considering any visual compromise. Validate PSRAM initialization and supported TLS/Matter allocator placement on the actual build.
+- The product listing says 32 MB flash and 16 MB PSRAM. The installed-board configuration targets 8 MB flash. Read the physical flash ID, boot PSRAM size, partition table, and bootloader settings for each hardware variant. Build flags and free-heap totals cannot settle this.
+- The cached app slots are **3,342,336 bytes each**. The cached display image is **2,598,832 bytes**, yielding **743,504 bytes** of slot headroom. Measure the actual Matter release image. Reject oversized images against the inactive slot. Preserve NVS, device identity, commissioning data, and existing location overrides through upgrades.
+- A steady DMA refresh can conceal repeated animation frames. A second CPU core can still stall on flash or shared resources. Measure deadlines and visible tearing. Avoid flash writes on brightness changes, unbounded waits for an animation-free network window, and whole-device restarts for API timeouts.
+- Old code and comments disagree about bit depth, allocation order, and PSRAM. Reuse verified fixes selectively. Generate the actual onboarding payload, check QR capacity, preserve contrast and quiet zone, and scan the physical panel with phones. Keep boot logging nonblocking with USB unplugged.
+
+## Implementation and release gates
+
+1. **Qualify one board before selecting a flash layout.** Record physical memory, working toolchain/driver versions, panel supply, partition table, and rollback capability. Baseline the current renderer's frame times and panel scan rate with the heaviest transition. Preserve a known-good USB recovery image.
+2. **Prove the memory and scheduling combination first.** Reserve internal scanout, start operational Matter with a subscription, and repeat flight TLS handshakes under animation. Record worst frame time, missed deadlines, heap low-water marks and largest blocks, stack margins, fetch latency and snapshot age. Compare on identical hardware. Escalate a measured shortfall before changing normal-plane colour depth.
+3. **Finish the product state machine.** Test both setup methods, failed/abandoned commissioning, power interruption, offline configured boots, gestures on all screens, missing sensor, brightness-zero wake, and boot after an off command. Test full-brightness cold boot on panel power with no USB host.
+4. **Qualify A/B updates.** Check hardware target, inactive-slot fit, authenticity and digest before activation. Use signed customer releases. Confirm the new image locally with a healthy panel, renderer, BOOT input, and scheduler. Permit rollback without internet. Test interrupted downloads, first-boot failure, retained settings/fabric, and USB rescue. Use one USB bootstrap if bootloader or partition changes require it. Normal application OTA assumes the installed layout is compatible.
+5. **Proposed release test.** Run a 24-hour on-board comparison with maximum route payloads, TLS retries, Matter slider traffic, reporting, controller reconnects, and router outages. Require zero observed missed plane-animation deadlines, no visible tearing, fresh data on wake, and bounded polling whenever the API is available. Test OTA maintenance and reboot separately. Record results and unresolved limits before wider rollout.
