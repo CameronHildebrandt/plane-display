@@ -89,7 +89,7 @@ Do not put the Worker on a paid usage plan unless you deliberately want paid ove
 
 ### GitHub Actions deployment (separate Cloudflare account)
 
-The repository includes `.github/workflows/deploy.yml`. It tests every push to `main`, then applies remaining D1 migrations and deploys the Worker. It intentionally uses GitHub Actions rather than Cloudflare's Git integration, so the GitHub account can remain connected to a different Cloudflare account.
+The repository includes `.github/workflows/deploy.yml`. In the updated workflow, pushes to `main` run backend tests only. A manually dispatched run creates a firmware candidate; it does not deploy the Worker, update a fleet manifest, or send firmware to displays. The workflow change takes effect only after it is merged to the default branch.
 
 ## Fleet administration and firmware channels
 
@@ -100,15 +100,30 @@ passkey-only. The fragment is never sent to the server as part of a page URL.
 
 Each display has one firmware channel:
 
-- **Stable** receives releases created automatically when `main` changes.
-- **Preview** receives only a manually dispatched **Preview** release from the
-  GitHub Actions workflow.
+- **Stable** currently receives the stable manifest already configured in the Worker.
+- **Preview** currently receives the preview manifest already configured in the Worker.
 - **Local** never receives a cloud OTA manifest. Use USB or a LAN upload while
   iterating on this display; it cannot accidentally update another display.
 
-Set one test board to Local for day-to-day development. When you want to test a
-candidate OTA, switch it to Preview, run the workflow manually with the Preview
-channel, and promote the same reviewed commit by merging it to `main`.
+The updated workflow creates GitHub release candidates named
+`firmware-MAJOR.MINOR` and registers them in D1 without deploying them. The
+admin page can explicitly select a candidate for one display or the fleet.
+`MINOR` is the
+workflow run number, which increases across runs and may have gaps. `MAJOR`
+defaults to 0 and changes only when the repository variable
+`FIRMWARE_MAJOR_VERSION` is changed manually. The build label is separate from
+the legacy integer firmware version.
+
+Local builds use `MAJOR.MINOR-tN` labels, where `N` is a local build counter
+under `.pio` and `MINOR` is `PLANE_DISPLAY_RELEASE_VERSION` (defaults to 0).
+Set `PLANE_DISPLAY_MAJOR_VERSION` to the intended major version when building
+locally. A specific label may be supplied using `PLANE_DISPLAY_BUILD_LABEL`.
+The server offers firmware only after explicit selection. The updated device
+firmware uses a separate deployment sequence to accept an older selected build;
+older firmware can only install a newer integer version and needs an initial
+upgrade before it can roll back. USB test builds report their `-tN` label.
+Install source is `unknown` when a release image was flashed by USB and the
+device cannot distinguish that from another copy of the same image.
 
 Create a GitHub environment named `production` and add these environment secrets there:
 

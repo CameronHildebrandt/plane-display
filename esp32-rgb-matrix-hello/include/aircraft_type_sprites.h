@@ -328,6 +328,7 @@ constexpr AircraftTypeSpriteMapping kAircraftTypeSpriteMappings[] PROGMEM = {
   {"MV22", 11},  // osprey
   {"P180", 3},  // twin_engine_prop
   {"P28A", 1},  // single_engine_prop
+  {"P28S", 1},  // single_engine_prop
   {"P3", 4},  // four_engine_prop
   {"P32R", 1},  // single_engine_prop
   {"P46T", 1},  // single_engine_prop

@@ -34,6 +34,63 @@ test("device fetches cached flight-data contract", async () => {
   assert.equal(body.flights[0].flightProgressEstimated, true);
 });
 
+test("the ADSB.lol secret is sent to the provider and omitted from client responses", async () => {
+  const { store, key } = await setup();
+  const apiKey = "test-adsb-api-key";
+  const calls = [];
+  const env = { ADSBLOL_API_KEY: apiKey, fetch: async (url, init) => {
+    const { hostname, pathname } = new URL(url);
+    calls.push({ hostname, pathname, key: new Headers(init.headers).get("x-api-key"), redirect: init.redirect });
+    if (hostname === "auth.opensky-network.org") {
+      return new Response(JSON.stringify({ access_token: "test-opensky-token" }));
+    }
+    if (hostname === "opensky-network.org") return new Response("{}");
+    return liveSource.fetch(url, init);
+  } };
+  const headers = { "X-Device-Key": key };
+  const flightData = await handle(request("/flightdata", { headers }), store, env);
+  const health = await handle(request("/api/device/provider-health", { headers }), store, env);
+  assert.equal(flightData.status, 200);
+  const payload = await flightData.text();
+  assert.equal(JSON.parse(payload).source, "adsb.lol");
+  assert.equal(JSON.parse(payload).flights[0].origin, "YVR");
+  assert.equal(health.status, 200);
+  const diagnostics = await health.text();
+  assert.equal(JSON.parse(diagnostics).providers[0].ok, true);
+  assert.equal(payload.includes(apiKey) || diagnostics.includes(apiKey), false);
+  assert.equal(calls.filter(call => call.pathname.startsWith("/v2/point/")).length, 2);
+  assert.equal(calls.some(call => call.pathname === "/api/0/routeset"), true);
+  assert.equal(calls.some(call => call.hostname === "api.adsbdb.com"), true);
+  for (const call of calls) {
+    assert.equal(call.key, call.hostname === "api.adsb.lol" ? apiKey : null);
+    if (call.key) assert.equal(call.redirect, "error");
+  }
+});
+
+test("flight responses include solar day and night, including cached and unavailable flights", async () => {
+  for (const night of [false, true]) {
+    const { store, key } = await setup();
+    store.devices.get("test").latitude = night ? 51.1234 : 51.1235;
+    let solarCalls = 0;
+    const now = Math.floor(Date.now() / 1000);
+    const env = { fetch: async url => {
+      if (String(url).includes("api.sunrise-sunset.org")) {
+        solarCalls++;
+        return Response.json({ date: new Date().toISOString().slice(0, 10), tzid: "UTC", sunrise: now - 100, sunset: now + (night ? -1 : 100), sun_status: "normal" });
+      }
+      if (night) throw new Error("offline");
+      return Response.json({ ac: [] });
+    } };
+    const headers = { "X-Device-Key": key };
+    const first = await (await handle(request("/flightdata", { headers }), store, env)).json();
+    const second = await (await handle(request("/flightdata", { headers }), store, env)).json();
+    assert.equal(first.night, night);
+    assert.equal(second.night, night);
+    assert.equal(solarCalls, 1);
+    if (night) assert.equal(first.source, "unavailable");
+  }
+});
+
 test("does not turn a stale ADSB.lol position into a fresh nearby flight", async () => {
   const { store, key } = await setup();
   const source = { fetch: async url => {
@@ -57,18 +114,28 @@ test("expires a stale snapshot instead of preserving departed flights indefinite
   assert.deepEqual(body.flights, []);
 });
 
-test("flight data carries only a validated authenticated firmware manifest", async () => {
+test("firmware is offered only when an admin explicitly selects a build", async () => {
   const { store, key } = await setup();
   const release = {
     FIRMWARE_RELEASE_VERSION: "42",
-    FIRMWARE_RELEASE_URL: "https://github.com/CameronHildebrandt/plane-display/releases/download/firmware-42/firmware.bin",
+    FIRMWARE_RELEASE_URL: "https://github.com/CameronHildebrandt/plane-display/releases/download/firmware-0.42/firmware.bin",
     FIRMWARE_RELEASE_SHA256: "a".repeat(64)
   };
-  const response = await handle(request("/flightdata", { headers: { "X-Device-Key": key } }), store, { ...liveSource, ...release });
+  const headers = { "X-Device-Key": key };
+  const initial = await (await handle(request("/flightdata", { headers }), store, { ...liveSource, ...release })).json();
+  assert.equal(initial.firmware, null);
+  store.firmwareBuilds = [{ label: "0.42", version: 42, url: release.FIRMWARE_RELEASE_URL, sha256: release.FIRMWARE_RELEASE_SHA256 }];
+  const token = "firmware-admin-session-123456789012345678901234567890";
+  await store.createAdminSession(await hash(token), "admin", Math.floor(Date.now() / 1000) + 60);
+  const deploy = await handle(request("/admin/api/firmware/deploy", { method: "POST", headers: { Cookie: `plane_admin_session=${token}` }, body: JSON.stringify({ deviceId: "test", label: "0.42" }) }), store, {});
+  assert.equal(deploy.status, 200);
+  const response = await handle(request("/flightdata", { headers }), store, { ...liveSource, ...release });
   const body = await response.json();
   assert.equal(body.firmwareVersion, 42);
   assert.deepEqual(body.firmware, {
     version: 42,
+    label: "0.42",
+    deploymentId: 1,
     url: release.FIRMWARE_RELEASE_URL,
     sha256: release.FIRMWARE_RELEASE_SHA256
   });
@@ -79,6 +146,25 @@ test("flight data carries only a validated authenticated firmware manifest", asy
   const localBody = await localResponse.json();
   assert.equal(localBody.firmware, null);
   assert.equal(localStore.devices.get("test").lastFirmwareVersion, 17);
+  const again = await handle(request("/admin/api/firmware/deploy", { method: "POST", headers: { Cookie: `plane_admin_session=${token}` }, body: JSON.stringify({ deviceId: "test", label: "0.42" }) }), store, {});
+  assert.equal(again.status, 200);
+  assert.equal((await store.getFirmwareTarget("test")).deploymentId, 2);
+  store.firmwareBuilds.push({ label: "0.12", version: 12, url: "https://github.com/CameronHildebrandt/plane-display/releases/download/firmware-0.12/firmware.bin", sha256: "b".repeat(64) });
+  const rollback = await handle(request("/admin/api/firmware/deploy", { method: "POST", headers: { Cookie: `plane_admin_session=${token}` }, body: JSON.stringify({ deviceId: "test", label: "0.12" }) }), store, {});
+  assert.equal(rollback.status, 200);
+  const rolledBackTarget = await (await handle(request("/flightdata", { headers }), store, { ...liveSource, ...release })).json();
+  assert.equal(rolledBackTarget.firmware.version, 12);
+  assert.equal(rolledBackTarget.firmware.deploymentId, 3);
+  const unauthorized = await handle(request("/admin/api/firmware/deploy", { method: "POST", body: JSON.stringify({ deviceId: "test", label: "0.42" }) }), store, {});
+  assert.equal(unauthorized.status, 401);
+  store.devices.set("other", { ...store.devices.get("test"), id: "other", name: "Other" });
+  assert.equal(await store.getFirmwareTarget("other"), null);
+  const fleetDeploy = await handle(request("/admin/api/firmware/deploy", { method: "POST", headers: { Cookie: `plane_admin_session=${token}` }, body: JSON.stringify({ all: true, label: "0.42" }) }), store, {});
+  assert.equal(fleetDeploy.status, 200);
+  assert.equal((await fleetDeploy.json()).count, 2);
+  assert.equal((await store.getFirmwareTarget("other")).label, "0.42");
+  const missing = await handle(request("/admin/api/firmware/deploy", { method: "POST", headers: { Cookie: `plane_admin_session=${token}` }, body: JSON.stringify({ deviceId: "test", label: "0.999" }) }), store, {});
+  assert.equal(missing.status, 404);
 });
 
 test("fleet admin sign-in starts with a registered passkey and does not expose fleet data anonymously", async () => {
@@ -91,6 +177,25 @@ test("fleet admin sign-in starts with a registered passkey and does not expose f
   assert.equal(options.rpId, "local.test");
   const fleetResponse = await handle(request("/admin/api/fleet"), store, {});
   assert.equal(fleetResponse.status, 401);
+});
+
+test("device diagnostics are authenticated, bounded and exclude unapproved data", async () => {
+  const { store, key } = await setup();
+  const header = JSON.stringify({ isWifiConnected: true, isWifiSetup: true, flightCount: 3, freeHeapBytes: 12345, buildLabel: "1.12-t16", ssid: "PRIVATE-SSID", wifiPassword: "PRIVATE-PASSWORD", uptimeSeconds: -1 });
+  const config = await handle(request("/api/device/config", { headers: { "X-Device-Key": key, "X-Firmware-Version": "42", "X-Display-Diagnostics": header } }), store, {});
+  assert.equal(config.status, 200);
+  const adminToken = "admin-session-123456789012345678901234567890123";
+  await store.createAdminSession(await hash(adminToken), "admin", Math.floor(Date.now() / 1000) + 60);
+  const fleet = await handle(request("/admin/api/fleet", { headers: { Cookie: `plane_admin_session=${adminToken}` } }), store, {});
+  const body = await fleet.json();
+  assert.equal(body.devices[0].lastFirmwareVersion, 42);
+  assert.equal(body.devices[0].diagnostics.flightCount, 3);
+  assert.equal(body.devices[0].diagnostics.isWifiConnected, true);
+  assert.equal(body.devices[0].diagnostics.buildLabel, "1.12-t16");
+  assert.equal(body.devices[0].diagnostics.uptimeSeconds, undefined);
+  assert.equal(JSON.stringify(body).includes("PRIVATE-"), false);
+  const unauthenticated = await handle(request("/api/device/config", { headers: { "X-Display-Diagnostics": header } }), store, {});
+  assert.equal(unauthenticated.status, 401);
 });
 
 test("a paired display owner can begin passkey enrolment without gaining fleet access", async () => {

@@ -49,7 +49,7 @@
 #endif
 
 #ifndef LED_PLANE_BACKEND_URL
-#define LED_PLANE_BACKEND_URL ""
+#define LED_PLANE_BACKEND_URL "https://winglet.winglet.workers.dev/flightdata"
 #endif
 
 #ifndef LED_PLANE_DEVICE_KEY
@@ -58,6 +58,9 @@
 
 #ifndef LED_PLANE_FIRMWARE_VERSION
 #define LED_PLANE_FIRMWARE_VERSION 0
+#endif
+#ifndef LED_PLANE_BUILD_LABEL
+#define LED_PLANE_BUILD_LABEL "0.0-t0"
 #endif
 
 // Troubleshooting switch: leave the Matter code and its commissioning state
@@ -197,11 +200,15 @@ void stopManualNetworkSetupPortal();
 
 struct FirmwareRelease {
   uint32_t version = 0;
+  uint32_t deploymentId = 0;
+  char label[32] = {};
   char url[256] = {};
   char sha256[65] = {};
 };
 
 FirmwareRelease pendingFirmwareRelease;
+uint32_t appliedDeploymentId = 0;
+char firmwareInstallSource[8] = "unknown";
 volatile bool firmwareUpdateInProgress = false;
 volatile bool firmwareUpdateFinished = false;
 volatile bool firmwareUpdateSucceeded = false;
@@ -292,6 +299,9 @@ char flightFetchResponse[kFlightResponseCapacity] = {};
 // when a request merely began.
 char lastFlightRefreshTime[9] = "--:--:--";
 uint32_t appliedFlightRefreshes = 0;
+unsigned long lastFlightRefreshMillis = 0;
+uint32_t lastFlightDataAgeSeconds = 0;
+bool lastFlightDataStale = false;
 bool idleToRouteTransitionActive = false;
 bool routeToIdleTransitionActive = false;
 bool idleToRouteCardDrawn = false;
@@ -2279,20 +2289,108 @@ AircraftSprite aircraftSpriteForType(const char* type) {
   return AircraftSprite::Unknown;
 }
 
+bool aircraftNightMode = false;
+
+uint8_t aircraftPixelBrightness(AircraftSprite sprite, int x, int y, unsigned long frame) {
+  const uint8_t index = static_cast<uint8_t>(sprite);
+  if (index >= kAircraftSpriteCount || x < 0 || y < 0 || x >= kAircraftSpriteDimensions[index] || y >= kAircraftSpriteDimensions[index]) return 0;
+  const uint64_t bit = 1ULL << (32 - x);
+  if (kAircraftSpriteMasks[index][y] & bit) return 255;
+  if (kAircraftPropMasks[index][y] & bit) {
+    const int position = sprite == AircraftSprite::SingleRotorHelicopter ? y : x;
+    return ((frame + position * 3) % 4 == 0) ? 170 : 65;
+  }
+  if (!(kAircraftSweepMasks[index][y] & bit)) return 0;
+  const AircraftRotor* rotor = nullptr;
+  int bestDistance = 0x7fffffff;
+  for (const AircraftRotor& candidate : kAircraftRotors[index]) {
+    if (!candidate.radius) continue;
+    const int dx = 2 * x - candidate.x2, dy = 2 * y - candidate.y2;
+    const int distance = dx * dx + dy * dy;
+    if (distance < bestDistance) { rotor = &candidate; bestDistance = distance; }
+  }
+  if (!rotor) return 40;
+  static constexpr int8_t directions[24][2] = {
+    {100,0},{97,26},{87,50},{71,71},{50,87},{26,97},
+    {0,100},{-26,97},{-50,87},{-71,71},{-87,50},{-97,26},
+    {-100,0},{-97,-26},{-87,-50},{-71,-71},{-50,-87},{-26,-97},
+    {0,-100},{26,-97},{50,-87},{71,-71},{87,-50},{97,-26}
+  };
+  const bool counterRotate = (sprite == AircraftSprite::Osprey || sprite == AircraftSprite::DualRotorHelicopter) && rotor == &kAircraftRotors[index][1];
+  const int step = frame % 24;
+  const int phase = ((counterRotate ? 24 - step : step) + index * 3) % 24;
+  const int dx = 2 * x - rotor->x2, dy = 2 * y - rotor->y2;
+  const int blades = sprite == AircraftSprite::Osprey ? 3 : 2;
+  for (int blade = 0; blade < blades; ++blade) {
+    const int direction = (phase + blade * (24 / blades)) % 24;
+    const int vx = directions[direction][0], vy = directions[direction][1];
+    const int cross = abs(dx * vy - dy * vx);
+    const int forward = dx * vx + dy * vy;
+    if (forward >= 0 && cross <= max(abs(vx), abs(vy))) return 85;
+  }
+  // Quantise direction, then vary each radial together across the sweep.
+  const int ax = abs(dx), ay = abs(dy);
+  int sector = ax >= ay ? (ay * 2 >= ax ? 1 : 0) : (ax * 2 >= ay ? 1 : 2);
+  if (dx < 0) sector = 4 - sector;
+  if (dy < 0) sector = (8 - sector) % 8;
+  uint32_t noise = static_cast<uint32_t>(frame) * 2654435761U + sector * 2246822519U + index * 3266489917U;
+  noise ^= noise >> 16;
+  return 18 + noise % 20;
+}
+
+uint16_t aircraftPixelColor(AircraftSprite sprite, int x, int y, unsigned long frame) {
+  const uint8_t index = static_cast<uint8_t>(sprite);
+  if (index >= kAircraftSpriteCount || x < 0 || y < 0 || x >= kAircraftSpriteDimensions[index] || y >= kAircraftSpriteDimensions[index]) return 0;
+  const uint64_t bit = 1ULL << (32 - x);
+  if (kAircraftWhiteLightMasks[index][y] & bit) return matrix.color565(255, 255, 255);
+  if ((kAircraftRedLightMasks[index][y] | kAircraftGreenLightMasks[index][y] | kAircraftStrobeMasks[index][y]) & bit) {
+    if (!aircraftNightMode) return matrix.color565(255, 255, 255);
+    if (kAircraftRedLightMasks[index][y] & bit) return visibleColor(255, 0, 0);
+    if (kAircraftGreenLightMasks[index][y] & bit) return visibleColor(0, 255, 0);
+    const uint8_t level = frame % 16 < 12 ? 128 : 255;
+    return matrix.color565(level, level, level);
+  }
+  const uint8_t brightness = aircraftPixelBrightness(sprite, x, y, frame);
+  const uint8_t level = aircraftNightMode ? (static_cast<uint16_t>(brightness) * 128 / 255) : brightness;
+  return matrix.color565(level, level, level);
+}
+
+unsigned long aircraftSpriteFrame = 0;
+
 void drawAircraftSprite(AircraftSprite sprite, int16_t x, int16_t y, uint16_t color) {
   const uint8_t spriteIndex = static_cast<uint8_t>(sprite);
   if (spriteIndex >= kAircraftSpriteCount) return;
-  for (uint8_t row = 0; row < kAircraftSpriteSize; ++row) {
-    const uint64_t pixels = kAircraftSpriteMasks[spriteIndex][row];
-    for (uint8_t column = 0; column < kAircraftSpriteSize; ++column) {
-      if (pixels & (1ULL << (32 - column))) matrix.drawPixel(x + column, y + row, color);
+  const uint8_t spriteSize = kAircraftSpriteDimensions[spriteIndex];
+  const unsigned long frame = millis() / 125;
+  aircraftSpriteFrame = frame;
+  for (uint8_t row = 0; row < spriteSize; ++row) {
+    for (uint8_t column = 0; column < spriteSize; ++column) {
+      const uint16_t pixel = aircraftPixelColor(sprite, column, row, frame);
+      if (pixel) matrix.drawPixel(x + column, y + row, pixel);
     }
   }
 }
 
-// Aircraft source sprites are deliberately 33×33, with their nose and tail on
-// the centreline. The upper-right art region bleeds into the display's outer
-// edge, so use every original pixel without resampling or clipping.
+void animateAircraftSprite(AircraftSprite sprite, int16_t x, int16_t y) {
+  const uint8_t index = static_cast<uint8_t>(sprite);
+  const unsigned long frame = millis() / 125;
+  if (frame == aircraftSpriteFrame) return;
+  const uint8_t size = kAircraftSpriteDimensions[index];
+  for (uint8_t row = 0; row < size; ++row) {
+    const uint64_t animated = kAircraftPropMasks[index][row] | kAircraftSweepMasks[index][row] | kAircraftRedLightMasks[index][row] | kAircraftGreenLightMasks[index][row] | kAircraftStrobeMasks[index][row];
+    for (uint8_t column = 0; column < size; ++column) {
+      if (!(animated & (1ULL << (32 - column)))) continue;
+      const uint16_t before = aircraftPixelColor(sprite, column, row, aircraftSpriteFrame);
+      const uint16_t after = aircraftPixelColor(sprite, column, row, frame);
+      if (before != after) matrix.drawPixel(x + column, y + row, after);
+    }
+  }
+  aircraftSpriteFrame = frame;
+}
+
+// Aircraft source sprites retain their supplied native dimensions (normally
+// 33×33; the Stratofortress is intentionally 32×32). The art region bleeds
+// into the display's outer edge without resampling or clipping.
 void drawAircraftPanelSprite(const char* aircraftType, int16_t x, int16_t y, uint16_t color) {
   const AircraftSprite sprite = aircraftSpriteForType(aircraftType);
   if (sprite == AircraftSprite::Unknown) {
@@ -2307,20 +2405,21 @@ void drawAircraftPanelSprite(const char* aircraftType, int16_t x, int16_t y, uin
 // Fallback badges deliberately stay top-down. The no-planes animation is
 // different: it travels left-to-right, so rotate each top-down silhouette
 // clockwise and put its nose in the direction of travel.
-void drawNoPlanesSpritePixel(int16_t x, int16_t y, uint8_t sourceX, uint8_t sourceY,
-                             uint16_t color) {
-  matrix.drawPixel(x + 32 - sourceY, y + sourceX, color);
+void drawNoPlanesSpritePixel(int16_t x, int16_t y, uint8_t spriteSize,
+                             uint8_t sourceX, uint8_t sourceY, uint16_t color) {
+  matrix.drawPixel(x + spriteSize - 1 - sourceY, y + sourceX, color);
 }
 
 void drawNoPlanesAircraftSprite(AircraftSprite sprite, int16_t x, int16_t y, uint16_t color) {
   // Use the same editable source PNGs as the fallback badge, then rotate the
   // nose-up sprite clockwise so it faces in the direction of travel.
   const uint8_t spriteIndex = static_cast<uint8_t>(sprite);
-  for (uint8_t row = 0; row < kAircraftSpriteSize; ++row) {
-    const uint64_t pixels = kAircraftSpriteMasks[spriteIndex][row];
-    for (uint8_t column = 0; column < kAircraftSpriteSize; ++column) {
-      if (pixels & (1ULL << (32 - column))) {
-        drawNoPlanesSpritePixel(x, y, column, row, color);
+  const uint8_t spriteSize = kAircraftSpriteDimensions[spriteIndex];
+  for (uint8_t row = 0; row < spriteSize; ++row) {
+    for (uint8_t column = 0; column < spriteSize; ++column) {
+      const uint16_t pixel = aircraftPixelColor(sprite, column, row, millis() / 125);
+      if (pixel) {
+        drawNoPlanesSpritePixel(x, y, spriteSize, column, row, pixel);
       }
     }
   }
@@ -2334,41 +2433,42 @@ struct NoPlanesScene {
   int16_t nextX;
 };
 
-bool noPlanesSpriteHasPixel(AircraftSprite sprite, int16_t spriteX, int16_t spriteY,
-                            int16_t panelX, int16_t panelY) {
+uint16_t noPlanesSpriteHasPixel(AircraftSprite sprite, int16_t spriteX, int16_t spriteY,
+                            int16_t panelX, int16_t panelY, unsigned long frame) {
   // This is the inverse of drawNoPlanesSpritePixel's clockwise rotation. It
   // reads the editable source mask directly, so differential painting keeps
   // working when a sprite's silhouette changes later.
+  const uint8_t spriteSize = kAircraftSpriteDimensions[static_cast<uint8_t>(sprite)];
   const int16_t sourceX = panelY - spriteY;
-  const int16_t sourceY = 32 - (panelX - spriteX);
-  if (sourceX < 0 || sourceX >= kAircraftSpriteSize ||
-      sourceY < 0 || sourceY >= kAircraftSpriteSize) {
+  const int16_t sourceY = spriteSize - 1 - (panelX - spriteX);
+  if (sourceX < 0 || sourceX >= spriteSize ||
+      sourceY < 0 || sourceY >= spriteSize) {
     return false;
   }
-  const uint64_t pixels = kAircraftSpriteMasks[static_cast<uint8_t>(sprite)][sourceY];
-  return (pixels & (1ULL << (32 - sourceX))) != 0;
+  return aircraftPixelColor(sprite, sourceX, sourceY, frame);
 }
 
-bool noPlanesSceneHasPixel(const NoPlanesScene& scene, int16_t panelX, int16_t panelY) {
-  if (noPlanesSpriteHasPixel(scene.primarySprite, scene.primaryX, 12, panelX, panelY)) return true;
-  return scene.hasNextSprite &&
-      noPlanesSpriteHasPixel(scene.nextSprite, scene.nextX, 12, panelX, panelY);
+uint16_t noPlanesSceneHasPixel(const NoPlanesScene& scene, int16_t panelX, int16_t panelY, unsigned long frame) {
+  const uint16_t primary = noPlanesSpriteHasPixel(scene.primarySprite, scene.primaryX, 12, panelX, panelY, frame);
+  if (primary) return primary;
+  return scene.hasNextSprite ? noPlanesSpriteHasPixel(scene.nextSprite, scene.nextX, 12, panelX, panelY, frame) : 0;
 }
 
 void drawNoPlanesSceneDelta(const NoPlanesScene& before, const NoPlanesScene& after) {
-  const uint16_t black = matrix.color565(0, 0, 0);
-  const uint16_t white = matrix.color565(255, 255, 255);
+  static unsigned long previousFrame = 0;
+  const unsigned long frame = millis() / 125;
   // Only the pixels whose composited value changes are written. Although the
   // test spans the small fixed flight lane, it is sprite-data driven: moving
   // or replacing any 33×33 source asset automatically produces its own true
   // leading/trailing edges without per-sprite paint code.
-  for (int16_t y = 12; y < 12 + kAircraftSpriteSize; ++y) {
+  for (int16_t y = 12; y < 12 + kAircraftSpriteMaskSize; ++y) {
     for (int16_t x = 0; x < matrix.width(); ++x) {
-      const bool wasLit = noPlanesSceneHasPixel(before, x, y);
-      const bool isLit = noPlanesSceneHasPixel(after, x, y);
-      if (wasLit != isLit) matrix.drawPixel(x, y, isLit ? white : black);
+      const uint16_t wasLit = noPlanesSceneHasPixel(before, x, y, previousFrame);
+      const uint16_t isLit = noPlanesSceneHasPixel(after, x, y, frame);
+      if (wasLit != isLit) matrix.drawPixel(x, y, isLit);
     }
   }
+  previousFrame = frame;
 }
 
 void drawNoPlanesFrame() {
@@ -3072,6 +3172,42 @@ bool beginBackendRequest(HTTPClient& request, WiFiClientSecure& secureClient,
   return request.begin(url);
 }
 
+void addDisplayDiagnostics(HTTPClient& request) {
+  JsonDocument diagnostics;
+  const bool connected = networkIsAvailable();
+  // The SSID is consulted only on the device; only the boolean is sent.
+  diagnostics["isWifiSetup"] = WiFi.SSID().length() > 0;
+  diagnostics["buildLabel"] = LED_PLANE_BUILD_LABEL;
+  diagnostics["firmwareSource"] = firmwareInstallSource;
+  diagnostics["appliedDeploymentId"] = appliedDeploymentId;
+  diagnostics["isWifiConnected"] = connected;
+  diagnostics["isMatterEnabled"] = kMatterRuntimeEnabled;
+  if (matterStarted) {
+    diagnostics["isMatterSetup"] = Matter.isDeviceCommissioned();
+    diagnostics["isMatterConnected"] = Matter.isDeviceConnected();
+  }
+  diagnostics["displayOn"] = matterDisplayEnabled;
+  diagnostics["showingNoPlanes"] = showingNoPlanes;
+  diagnostics["night"] = aircraftNightMode;
+  diagnostics["uptimeSeconds"] = millis() / 1000;
+  diagnostics["flightCount"] = routeCount;
+  diagnostics["freeHeapBytes"] = ESP.getFreeHeap();
+  diagnostics["freePsramBytes"] = ESP.getFreePsram();
+  diagnostics["consecutiveFailures"] = consecutiveFlightFetchFailures;
+  diagnostics["lastFlightHttpStatus"] = flightFetchStatus;
+  if (connected) diagnostics["wifiSignalDbm"] = WiFi.RSSI();
+  if (appliedFlightRefreshes) {
+    const uint32_t elapsed = (millis() - lastFlightRefreshMillis) / 1000;
+    diagnostics["secondsSinceRefresh"] = elapsed;
+    diagnostics["dataAgeSeconds"] = lastFlightDataAgeSeconds + elapsed;
+    diagnostics["dataStale"] = lastFlightDataStale;
+  }
+  String header;
+  serializeJson(diagnostics, header);
+  request.addHeader("X-Firmware-Version", String(LED_PLANE_FIRMWARE_VERSION));
+  request.addHeader("X-Display-Diagnostics", header);
+}
+
 bool isSecureFirmwareUrl(const char* value) {
   if (!value || strncmp(value, "https://github.com/", 19) != 0) return false;
   // Releases are immutable, versioned assets. Accept only our repository's
@@ -3141,6 +3277,11 @@ void fetchFirmwareUpdateTask(void*) {
       }
       if (writeOk && received == static_cast<size_t>(contentLength) &&
           strcasecmp(actualSha256, release.sha256) == 0 && Update.end(true)) {
+        Preferences preferences;
+        preferences.begin("led-plane", false);
+        preferences.putUInt("ota-pending-id", release.deploymentId);
+        preferences.putString("ota-pending-ver", release.label);
+        preferences.end();
         succeeded = true;
         Serial.printf("Verified firmware release %lu; restarting.\n", static_cast<unsigned long>(release.version));
       } else {
@@ -3158,7 +3299,7 @@ void fetchFirmwareUpdateTask(void*) {
 }
 
 void maybeStartFirmwareUpdate() {
-  if (pendingFirmwareRelease.version <= LED_PLANE_FIRMWARE_VERSION || firmwareUpdateInProgress ||
+  if (pendingFirmwareRelease.deploymentId == 0 || pendingFirmwareRelease.deploymentId <= appliedDeploymentId || firmwareUpdateInProgress ||
       millis() < firmwareRetryAfterMillis || !backgroundWorkMayStart()) {
     return;
   }
@@ -3174,13 +3315,18 @@ void maybeStartFirmwareUpdate() {
 
 void considerFirmwareRelease(JsonObject manifest) {
   const uint32_t version = manifest["version"] | 0U;
+  const uint32_t deploymentId = manifest["deploymentId"] | 0U;
+  const char* label = manifest["label"] | "";
   const char* url = manifest["url"] | "";
   const char* sha256 = manifest["sha256"] | "";
-  if (version <= LED_PLANE_FIRMWARE_VERSION || firmwareUpdateInProgress ||
+  if (!deploymentId || deploymentId <= appliedDeploymentId || !label[0] || strlen(label) >= sizeof(pendingFirmwareRelease.label) || firmwareUpdateInProgress ||
       !isSecureFirmwareUrl(url) || !isSha256(sha256)) {
+    if (!firmwareUpdateInProgress) pendingFirmwareRelease.deploymentId = 0;
     return;
   }
   pendingFirmwareRelease.version = version;
+  pendingFirmwareRelease.deploymentId = deploymentId;
+  strlcpy(pendingFirmwareRelease.label, label, sizeof(pendingFirmwareRelease.label));
   strlcpy(pendingFirmwareRelease.url, url, sizeof(pendingFirmwareRelease.url));
   strlcpy(pendingFirmwareRelease.sha256, sha256, sizeof(pendingFirmwareRelease.sha256));
   maybeStartFirmwareUpdate();
@@ -3476,6 +3622,7 @@ void fetchDeviceConfigTask(void*) {
       request.setConnectTimeout(4000);
       request.setTimeout(6000);
       request.addHeader("X-Device-Key", activeDeviceKey());
+      addDisplayDiagnostics(request);
       status = request.GET();
       if (status == HTTP_CODE_OK) {
         JsonDocument payload;
@@ -3715,11 +3862,21 @@ void processFetchedFlightResponse() {
 
   cacheBootDisplayName(payload["displayName"] | "");
   considerFirmwareRelease(payload["firmware"].as<JsonObject>());
+  if (payload["night"].is<bool>() && aircraftNightMode != payload["night"].as<bool>()) {
+    aircraftNightMode = payload["night"].as<bool>();
+    if (showingFlightPage() && !displayAnimationInProgress()) {
+      if (showingNoPlanes) drawNoPlanesFrame();
+      else if (routeCount > 0) drawAircraftPanelSprite(routes[routeIndex].aircraftType, 95, 3, matrix.color565(255, 255, 255));
+    }
+  }
 
   // HTTP success plus valid JSON is the moment a refresh becomes observable
   // to the display. Record it before reconciling the queue so the orange
   // debug line is updated along with the same snapshot.
   recordSuccessfulFlightRefresh();
+  lastFlightRefreshMillis = millis();
+  lastFlightDataAgeSeconds = payload["dataAgeSeconds"] | 0U;
+  lastFlightDataStale = payload["stale"] | false;
   consecutiveFlightFetchFailures = 0;
   ++appliedFlightRefreshes;
   memset(refreshedRoutes, 0, sizeof(refreshedRoutes));
@@ -3808,7 +3965,7 @@ void fetchFlightsTask(void*) {
       request.setConnectTimeout(8000);
       request.setTimeout(12000);
       request.addHeader("X-Device-Key", activeDeviceKey());
-      request.addHeader("X-Firmware-Version", String(LED_PLANE_FIRMWARE_VERSION));
+      addDisplayDiagnostics(request);
       status = request.GET();
       if (status == HTTP_CODE_OK) {
         const String response = request.getString();
@@ -4046,6 +4203,18 @@ bool updateRequestIsAuthorized() {
 void loadDisplayPreferences() {
   Preferences preferences;
   preferences.begin("led-plane", false);
+  appliedDeploymentId = preferences.getUInt("ota-applied-id", 0);
+  const uint32_t otaPending = preferences.getUInt("ota-pending-id", 0);
+  const String otaPendingVersion = preferences.getString("ota-pending-ver", "");
+  if (otaPending && otaPendingVersion == LED_PLANE_BUILD_LABEL) {
+    appliedDeploymentId = otaPending;
+    preferences.putUInt("ota-applied-id", appliedDeploymentId);
+    preferences.putString("ota-running", LED_PLANE_BUILD_LABEL);
+    preferences.remove("ota-pending-id");
+    preferences.remove("ota-pending-ver");
+  }
+  if (strstr(LED_PLANE_BUILD_LABEL, "-t")) strlcpy(firmwareInstallSource, "usb", sizeof(firmwareInstallSource));
+  else if (preferences.getString("ota-running", "") == LED_PLANE_BUILD_LABEL) strlcpy(firmwareInstallSource, "ota", sizeof(firmwareInstallSource));
   const String savedDeviceKey = preferences.getString("device-key", "");
   if (savedDeviceKey.length()) {
     strlcpy(persistedDeviceKey, savedDeviceKey.c_str(), sizeof(persistedDeviceKey));
@@ -4573,6 +4742,10 @@ void loop() {
       !idleToRouteTransitionActive && !routeToIdleTransitionActive && !bootToRouteTransitionActive &&
       millis() >= nextRouteAnimationMillis) {
     refreshActiveMarquees(routes[routeIndex]);
+    const AircraftSprite sprite = aircraftSpriteForType(routes[routeIndex].aircraftType);
+    if (sprite != AircraftSprite::Unknown && kAircraftSpriteAnimated[static_cast<uint8_t>(sprite)]) {
+      animateAircraftSprite(sprite, 95, 3);
+    }
     nextRouteAnimationMillis = millis() + 75;
   }
   if (showingFlightPage() && routeCount > 0 && !idleToRouteTransitionActive &&

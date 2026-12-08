@@ -3,8 +3,16 @@ export class LocalStore {
   async findDeviceByKeyHash(keyHash, now) { return [...this.devices.values()].find(d => d.apiKeyHash === keyHash || (d.previousApiKeyHash === keyHash && d.previousKeyExpiresAt > now)) || null; }
   async getDevice(id) { return this.devices.get(id) || null; }
   async listDevices() { return [...this.devices.values()].sort((a, b) => a.name.localeCompare(b.name)); }
+  async getProviderUsage(month) { return Object.fromEntries([...this.providerUsage.entries()].filter(([key]) => key.endsWith(`:${month}`)).map(([key, value]) => [key.slice(0, -(month.length + 1)), value])); }
+  async recordProviderHealth(provider, outcome, now) { this.providerHealth ||= new Map(); const hour = Math.floor(now / 3600) * 3600; const key = `${hour}:${provider}:${outcome}`; const entry = this.providerHealth.get(key) || { hour, provider, outcome, requests: 0 }; entry.requests++; this.providerHealth.set(key, entry); for (const [k, v] of this.providerHealth) if (v.hour < hour - 7 * 86400) this.providerHealth.delete(k); }
+  async getProviderHealth(since) { return [...(this.providerHealth?.values() || [])].filter(row => row.hour >= Math.floor(since / 3600) * 3600).sort((a, b) => a.hour - b.hour); }
   async setFirmwareChannel(id, firmwareChannel) { const device = this.devices.get(id); if (!device) return null; device.firmwareChannel = firmwareChannel; return device; }
   async noteDeviceCheckin(id, version, now) { const device = this.devices.get(id); if (device) Object.assign(device, { lastFirmwareVersion: version, lastSeenAt: now }); }
+  async listFirmwareBuilds() { return [...(this.firmwareBuilds || [])].sort((a, b) => b.version - a.version); }
+  async getFirmwareTarget(id) { return this.firmwareTargets?.get(id) || null; }
+  async deployFirmware(ids, label, now) { this.firmwareTargets ||= new Map(); const build = (await this.listFirmwareBuilds()).find(item => item.label === label); for (const id of ids) this.firmwareTargets.set(id, { ...build, deploymentId: this.nextDeploymentId = (this.nextDeploymentId || 0) + 1, createdAt: now }); }
+  async putDeviceDiagnostics(id, data, now) { this.deviceDiagnostics ||= new Map(); this.deviceDiagnostics.set(id, { ...data, reportedAt: now }); }
+  async listDeviceDiagnostics() { return Object.fromEntries(this.deviceDiagnostics || []); }
   async getSnapshot(id) { return this.snapshots.get(id) || null; }
   async putSnapshot(id, payload, fetchedAt) { this.snapshots.set(id, { payload, fetchedAt }); }
   async deleteSnapshot(id) { this.snapshots.delete(id); }

@@ -40,6 +40,9 @@ h1 { margin-bottom: 10px; font-size: clamp(23px, 6vw, 30px); letter-spacing: -.0
 h2 { margin-bottom: 5px; font-size: 16px; }
 p { color: #b7b7b7; line-height: 1.48; }
 .setup-copy { max-width: 335px; margin-right: auto; margin-left: auto; }
+.data-attribution { max-width: 340px; margin: 19px auto 0; color: #858585; font-size: 11px; line-height: 1.45; }
+.data-attribution a { color: #b4df9e; text-decoration-color: rgb(180 223 158 / .45); text-underline-offset: 2px; }
+.settings-attribution { margin-right: 0; margin-left: 0; padding-top: 20px; border-top: 1px solid #404040; }
 .bottom-sheet { position: fixed; top: var(--sheet-top, 49dvh); right: 0; bottom: 0; left: 0; overflow-y: auto; padding: 11px max(20px, env(safe-area-inset-right)) calc(30px + env(safe-area-inset-bottom)) max(20px, env(safe-area-inset-left)); background: rgb(36 36 36 / .88); border-top: 1px solid rgb(255 255 255 / .12); border-radius: 28px 28px 0 0; box-shadow: 0 -12px 35px rgb(0 0 0 / .32), inset 0 1px 0 rgb(255 255 255 / .06); backdrop-filter: blur(18px) saturate(115%); -webkit-backdrop-filter: blur(18px) saturate(115%); overscroll-behavior: contain; -webkit-overflow-scrolling: touch; will-change: top; }
 .bottom-sheet.is-animating { transition: top .32s cubic-bezier(.22, .8, .25, 1); }
 .sheet-handle { width: 44px; height: 5px; margin: 0 auto 20px; background: #6d6d6d; border-radius: 99px; touch-action: none; }

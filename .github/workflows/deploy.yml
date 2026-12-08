@@ -1,19 +1,11 @@
-name: Release and deploy Winglet
+name: Test and build firmware candidate
 
 on:
   push:
     branches: [main]
   workflow_dispatch:
-    inputs:
-      channel:
-        description: "Release channel"
-        required: true
-        default: stable
-        type: choice
-        options: [stable, preview]
 
-# The workflow token creates immutable release assets. Cloudflare credentials
-# remain repository secrets and are never embedded in the firmware.
+# Building a candidate does not publish it to any display.
 permissions:
   contents: write
 
@@ -36,13 +28,14 @@ jobs:
       - run: npm test
 
   firmware-release:
+    if: github.event_name == 'workflow_dispatch'
     needs: test
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.release.outputs.version }}
       url: ${{ steps.release.outputs.url }}
       sha256: ${{ steps.release.outputs.sha256 }}
-      channel: ${{ steps.release.outputs.channel }}
+      label: ${{ steps.release.outputs.label }}
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-python@v6
@@ -52,7 +45,12 @@ jobs:
         working-directory: esp32-rgb-matrix-hello
         env:
           PLANE_DISPLAY_RELEASE_VERSION: ${{ github.run_number }}
+          PLANE_DISPLAY_BUILD_LABEL: ${{ format('{0}.{1}', vars.FIRMWARE_MAJOR_VERSION || '0', github.run_number) }}
         run: |
+          if [ "$GITHUB_RUN_ATTEMPT" -ne 1 ]; then
+            echo 'Start a new workflow run to allocate a new minor version.'
+            exit 1
+          fi
           python -m pip install --upgrade platformio
           pio run -e waveshare_esp32_s3_rgb_matrix_ota
           cp .pio/build/waveshare_esp32_s3_rgb_matrix_ota/firmware.bin firmware.bin
@@ -63,22 +61,21 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ github.run_number }}
           REPOSITORY: ${{ github.repository }}
-          CHANNEL: ${{ inputs.channel || 'stable' }}
+          MAJOR: ${{ vars.FIRMWARE_MAJOR_VERSION || '0' }}
         working-directory: esp32-rgb-matrix-hello
         run: |
-          tag="firmware-${VERSION}"
-          if [ "$CHANNEL" = "preview" ]; then tag="firmware-preview-${VERSION}"; fi
+          case "$MAJOR" in ''|*[!0-9]*) echo 'Major must be a non-negative integer'; exit 1;; esac
+          tag="firmware-${MAJOR}.${VERSION}"
           if gh release view "$tag" >/dev/null 2>&1; then
-            gh release upload "$tag" firmware.bin firmware.bin.sha256 --clobber
-          else
-            gh release create "$tag" firmware.bin firmware.bin.sha256 --title "Firmware ${VERSION} (${CHANNEL})" --notes "Automated ${CHANNEL} firmware release for commit ${GITHUB_SHA}."
+            echo "Release $tag already exists; refusing to replace its assets."
+            exit 1
           fi
+          gh release create "$tag" firmware.bin firmware.bin.sha256 --target "$GITHUB_SHA" --title "Firmware ${MAJOR}.${VERSION} candidate" --notes "Tested candidate for commit ${GITHUB_SHA}. This build has not been deployed to displays."
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "label=${MAJOR}.${VERSION}" >> "$GITHUB_OUTPUT"
           echo "url=https://github.com/${REPOSITORY}/releases/download/${tag}/firmware.bin" >> "$GITHUB_OUTPUT"
           echo "sha256=$(cut -d ' ' -f1 firmware.bin.sha256)" >> "$GITHUB_OUTPUT"
-          echo "channel=${CHANNEL}" >> "$GITHUB_OUTPUT"
-
-  deploy:
+  register-candidate:
     needs: firmware-release
     runs-on: ubuntu-latest
     environment: production
@@ -87,29 +84,24 @@ jobs:
       - uses: actions/setup-node@v6
         with:
           node-version: 22
-      - name: Install Worker dependencies
-        working-directory: backend
-        run: npm ci
-      # wrangler-action treats every line in `command` as a Wrangler subcommand,
-      # so conditional shell must live in a regular run step.
-      - name: Publish verified release manifest and deploy Worker
+      - name: Register candidate for explicit deployment
         working-directory: backend
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-          RELEASE_CHANNEL: ${{ needs.firmware-release.outputs.channel }}
-          RELEASE_VERSION: ${{ needs.firmware-release.outputs.version }}
-          RELEASE_URL: ${{ needs.firmware-release.outputs.url }}
-          RELEASE_SHA256: ${{ needs.firmware-release.outputs.sha256 }}
+          MAJOR: ${{ vars.FIRMWARE_MAJOR_VERSION || '0' }}
+          VERSION: ${{ needs.firmware-release.outputs.version }}
+          URL: ${{ needs.firmware-release.outputs.url }}
+          SHA256: ${{ needs.firmware-release.outputs.sha256 }}
+          LABEL: ${{ needs.firmware-release.outputs.label }}
+          COMMIT_SHA: ${{ github.sha }}
         run: |
-          npx --yes wrangler@4 d1 migrations apply plane-display --remote
-          if [ "$RELEASE_CHANNEL" = 'preview' ]; then
-            printf %s "$RELEASE_VERSION" | npx --yes wrangler@4 secret put FIRMWARE_PREVIEW_VERSION
-            printf %s "$RELEASE_URL" | npx --yes wrangler@4 secret put FIRMWARE_PREVIEW_URL
-            printf %s "$RELEASE_SHA256" | npx --yes wrangler@4 secret put FIRMWARE_PREVIEW_SHA256
-          else
-            printf %s "$RELEASE_VERSION" | npx --yes wrangler@4 secret put FIRMWARE_RELEASE_VERSION
-            printf %s "$RELEASE_URL" | npx --yes wrangler@4 secret put FIRMWARE_RELEASE_URL
-            printf %s "$RELEASE_SHA256" | npx --yes wrangler@4 secret put FIRMWARE_RELEASE_SHA256
-          fi
-          npx --yes wrangler@4 deploy
+          case "$MAJOR" in ''|*[!0-9]*) exit 1;; esac
+          case "$VERSION" in ''|*[!0-9]*) exit 1;; esac
+          test "$LABEL" = "${MAJOR}.${VERSION}"
+          case "$SHA256" in *[!0-9a-f]*|'') exit 1;; esac
+          case "$COMMIT_SHA" in *[!0-9a-f]*|'') exit 1;; esac
+          case "$URL" in "https://github.com/CameronHildebrandt/plane-display/releases/download/firmware-${MAJOR}.${VERSION}/firmware.bin") ;; *) exit 1;; esac
+          test "${#SHA256}" -eq 64
+          test "${#COMMIT_SHA}" -eq 40
+          npx --yes wrangler@4 d1 execute plane-display --remote --command "INSERT INTO firmware_builds (label, version, url, sha256, commit_sha, created_at) VALUES ('${MAJOR}.${VERSION}', ${VERSION}, '${URL}', '${SHA256}', '${COMMIT_SHA}', unixepoch()) ON CONFLICT(label) DO NOTHING"

@@ -3,7 +3,7 @@
   "description": "Exact ICAO aircraft type designator to 33px display sprite mapping. Unknown codes deliberately render the globe.",
   "single_engine_private": ["SF50"],
   "single_engine_prop": [
-    "A36", "BE33", "BE35", "BE36", "C120", "C140", "C150", "C152", "C162", "C170", "C172", "C175", "C177", "C180", "C182", "C185", "C188", "C195", "C205", "C206", "C207", "C208", "C210", "C400", "DA20", "DA40", "DV20", "M20P", "M20T", "P28A", "P32R", "P46T", "PC12", "RV6", "RV7", "RV8", "SR20", "SR22", "TBM7", "TBM8", "TBM9", "V35"
+    "A36", "BE33", "BE35", "BE36", "C120", "C140", "C150", "C152", "C162", "C170", "C172", "C175", "C177", "C180", "C182", "C185", "C188", "C195", "C205", "C206", "C207", "C208", "C210", "C400", "DA20", "DA40", "DV20", "M20P", "M20T", "P28A", "P28S", "P32R", "P46T", "PC12", "RV6", "RV7", "RV8", "SR20", "SR22", "TBM7", "TBM8", "TBM9", "V35"
   ],
   "twin_engine_private": [
     "C25A", "C25B", "C25C", "C25M", "C500", "C501", "C510", "C525", "C550", "C551", "C560", "C56X", "C650", "C680", "C68A", "C700", "C750", "C77R", "CL30", "CL35", "CL60", "CL64", "E35L", "E50P", "E545", "E550", "E55P", "EA50", "EA55", "FA10", "FA20", "FA50", "FA7X", "FA8X", "FA900", "GL5T", "GL7T", "GLF4", "GLF5", "GLF6", "H25A", "H25B", "H25C", "HA42", "HDJT", "LJ24", "LJ25", "LJ31", "LJ35", "LJ40", "LJ45", "LJ55", "LJ60", "LJ70", "LJ75"
