@@ -1,7 +1,6 @@
 {
+  "@AHS": {"fullName": "Alberta Health Services", "brandColor": "#009D4D", "logo": "alberta_health.png", "tailNumbers": ["C-GLUD", "C-GLUL", "C-GLUN", "C-GLUP", "C-FSUG"]},
   "ACA": {"fullName": "Air Canada", "brandColor": "#F01428", "logo": "air_canada.png", "aliases": ["AC"]},
-  "JZA": {"fullName": "Air Canada Jazz", "brandColor": "#F01428", "logo": "air_canada_jazz.png"},
-  "AHS": {"fullName": "Alberta Health Services", "brandColor": "#009D4D", "logo": "alberta_health.png", "tailNumbers": ["C-GLUD", "C-GLUL", "C-GLUN", "C-GLUP", "C-FSUG"]},
   "ASP": {"fullName": "AirSprint", "brandColor": "#0067A2", "logo": "airsprint.png"},
   "CFC": {"fullName": "Royal Canadian Air Force", "brandColor": "#012169", "logo": "rcaf.png"},
   "CJT": {"fullName": "Cargojet", "brandColor": "#ED1B2D", "logo": "cargojet.png"},
@@ -9,6 +8,7 @@
   "CWA": {"fullName": "CanWest Air", "brandColor": "#DB5A3A", "logo": "canwest_air.png"},
   "FLE": {"fullName": "Flair Airlines", "brandColor": "#ADFF99", "logo": "flair.png"},
   "GLR": {"fullName": "Central Mountain Air", "brandColor": "#E4241C", "logo": "central_mountain_air.png"},
+  "JZA": {"fullName": "Air Canada Jazz", "brandColor": "#F01428", "logo": "air_canada_jazz.png"},
   "KLM": {"fullName": "Koninklijke Luchtvaart Maatschappij", "brandColor": "#00A1E4", "logo": "klm.png", "aliases": ["KL"]},
   "NCB": {"fullName": "North Cariboo Air", "brandColor": "#AB9E75", "logo": "north_cariboo_air.png"},
   "POE": {"fullName": "Porter", "brandColor": "#112855", "logo": "porter.png"},

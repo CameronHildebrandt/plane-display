@@ -27,7 +27,8 @@ def compile_catalog(mapping, sprite_dir, output_dir, registry):
     sprites, aliases, tails = {}, {}, {}
     ordered = sorted(brands.items())
     for index, (code, entry) in enumerate(ordered):
-        if not re.fullmatch(r"[A-Z0-9]{2,6}", code) or not isinstance(entry, dict):
+        tail_only = bool(re.fullmatch(r"@[A-Z0-9_]{1,24}", code))
+        if not (tail_only or re.fullmatch(r"[A-Z0-9]{2,6}", code)) or not isinstance(entry, dict):
             raise ValueError(f"Invalid brand code or entry: {code!r}")
         if set(entry) - {"fullName", "brandColor", "logo", "aliases", "tailNumbers"}:
             raise ValueError(f"{code}: unsupported field")
@@ -42,7 +43,9 @@ def compile_catalog(mapping, sprite_dir, output_dir, registry):
         for field in ("aliases", "tailNumbers"):
             if not isinstance(entry.get(field, []), list):
                 raise ValueError(f"{code}: {field} must be a list")
-        for alias in [code, *entry.get("aliases", [])]:
+        if tail_only and (entry.get("aliases") or not entry.get("tailNumbers")):
+            raise ValueError(f"{code}: tail-only entries require tailNumbers and cannot have aliases")
+        for alias in ([] if tail_only else [code, *entry.get("aliases", [])]):
             if not isinstance(alias, str) or not re.fullmatch(r"[A-Z0-9]{2,6}", alias):
                 raise ValueError(f"{code}: invalid callsign alias {alias!r}")
             if alias in aliases:
@@ -91,7 +94,9 @@ def compile_catalog(mapping, sprite_dir, output_dir, registry):
         lines += [f'  {{{json.dumps(code)}, {json.dumps(entry["fullName"])}, {{{rgb[0]}, {rgb[1]}, {rgb[2]}}}, &kBrandSprite_{Path(entry["logo"]).stem}}},']
     lines += ["};", "constexpr size_t kBrandDefinitionCount = sizeof(kBrandDefinitions) / sizeof(kBrandDefinitions[0]);", "", "constexpr BrandAlias kBrandAliases[] PROGMEM = {"]
     lines += [f'  {{{json.dumps(alias)}, {index}}},' for alias, index in sorted(aliases.items(), key=lambda item: (-len(item[0]), item[0]))]
-    lines += ["};", "constexpr size_t kBrandAliasCount = sizeof(kBrandAliases) / sizeof(kBrandAliases[0]);", "", "constexpr BrandTail kBrandTails[] PROGMEM = {"]
+    if not aliases:
+        lines += ['  {"", 0},']
+    lines += ["};", f"constexpr size_t kBrandAliasCount = {len(aliases)};", "", "constexpr BrandTail kBrandTails[] PROGMEM = {"]
     lines += [f'  {{{json.dumps(tail)}, {index}}},' for tail, index in sorted(tails.items())]
     # C++ does not permit a portable empty array; the sentinel is never matched.
     if not tails:

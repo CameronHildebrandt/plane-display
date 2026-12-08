@@ -20,8 +20,8 @@
 #include "brand-sprites/westjet.h"
 
 constexpr BrandDefinition kBrandDefinitions[] PROGMEM = {
+  {"@AHS", "Alberta Health Services", {0, 157, 77}, &kBrandSprite_alberta_health},
   {"ACA", "Air Canada", {240, 20, 40}, &kBrandSprite_air_canada},
-  {"AHS", "Alberta Health Services", {0, 157, 77}, &kBrandSprite_alberta_health},
   {"ASP", "AirSprint", {0, 103, 162}, &kBrandSprite_airsprint},
   {"CFC", "Royal Canadian Air Force", {1, 33, 105}, &kBrandSprite_rcaf},
   {"CJT", "Cargojet", {237, 27, 45}, &kBrandSprite_cargojet},
@@ -43,8 +43,7 @@ constexpr size_t kBrandDefinitionCount = sizeof(kBrandDefinitions) / sizeof(kBra
 
 constexpr BrandAlias kBrandAliases[] PROGMEM = {
   {"STAR", 13},
-  {"ACA", 0},
-  {"AHS", 1},
+  {"ACA", 1},
   {"ASP", 2},
   {"CFC", 3},
   {"CJT", 4},
@@ -64,17 +63,17 @@ constexpr BrandAlias kBrandAliases[] PROGMEM = {
   {"WEN", 15},
   {"WJA", 16},
   {"WPK", 17},
-  {"AC", 0},
+  {"AC", 1},
   {"KL", 10},
   {"WS", 16},
 };
-constexpr size_t kBrandAliasCount = sizeof(kBrandAliases) / sizeof(kBrandAliases[0]);
+constexpr size_t kBrandAliasCount = 24;
 
 constexpr BrandTail kBrandTails[] PROGMEM = {
-  {"CFSUG", 1},
-  {"CGLUD", 1},
-  {"CGLUL", 1},
-  {"CGLUN", 1},
-  {"CGLUP", 1},
+  {"CFSUG", 0},
+  {"CGLUD", 0},
+  {"CGLUL", 0},
+  {"CGLUN", 0},
+  {"CGLUP", 0},
 };
 constexpr size_t kBrandTailCount = 5;

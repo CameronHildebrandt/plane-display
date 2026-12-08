@@ -43,8 +43,9 @@ class BrandSpriteTests(unittest.TestCase):
             assert(strcmp(resolveBrand("", "ACA1", "")->code, "ACA") == 0);
             assert(strcmp(resolveBrand("CWA", "WJA1164", "")->code, "WJA") == 0);
             assert(strcmp(resolveBrand("JZA", "", "")->code, "JZA") == 0);
-            assert(strcmp(resolveBrand("CWA", "CWA1", "C-GLUP")->code, "AHS") == 0);
-            assert(strcmp(resolveBrand("CWA", "CGLUN", "")->code, "AHS") == 0);
+            assert(strcmp(resolveBrand("CWA", "CWA1", "C-GLUP")->code, "@AHS") == 0);
+            assert(strcmp(resolveBrand("CWA", "CGLUN", "")->code, "@AHS") == 0);
+            assert(resolveBrand("AHS", "AHS1", "") == nullptr);
             assert(strcmp(resolveBrand("", "CFC3422", "330004")->code, "CFC") == 0);
             assert(strcmp(resolveBrand("", "STAR1", "")->code, "STA") == 0);
             assert(strcmp(resolveBrand("", "RCH1", "")->code, "USM") == 0);
@@ -77,6 +78,53 @@ class BrandSpriteTests(unittest.TestCase):
             mapping.write_text(json.dumps(brands))
             with self.assertRaisesRegex(ValueError, "Duplicate brand alias"):
                 generator.compile_catalog(mapping, sprite_dir, directory / "out", directory / "registry.h")
+
+    def test_multiple_tail_only_groups_do_not_claim_airline_codes(self):
+        compiler = shutil.which("c++")
+        if not compiler:
+            self.skipTest("A C++ compiler is required")
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            sprites = directory / "art"
+            sprites.mkdir()
+            Image.new("RGBA", (32, 32), (255, 0, 0, 255)).save(sprites / "test.png")
+            common = {"brandColor": "#123456", "logo": "test.png"}
+            catalog = {
+                "@AHS": {**common, "fullName": "Alberta Health", "tailNumbers": ["C-GLUP"]},
+                "@OTHER": {**common, "fullName": "Other", "tailNumbers": ["N123AB"]},
+                "AHS": {**common, "fullName": "High Sky"},
+            }
+            mapping = directory / "brands.json"
+            mapping.write_text(json.dumps(catalog))
+            include = directory / "include"
+            generator.compile_catalog(mapping, sprites, include / "brand-sprites", include / "brand_sprites.h")
+            # Quoted includes in the resolver use its own folder first, so copy
+            # the generic headers beside the temporary generated registry.
+            shutil.copy(ROOT / "include/brand_lookup.h", include / "brand_lookup.h")
+            shutil.copy(ROOT / "include/brand_resolver.h", include / "brand_resolver.h")
+            source = r'''
+              #define PROGMEM
+              #include "brand_resolver.h"
+              #include <cassert>
+              #include <cstring>
+              int main() {
+                assert(strcmp(resolveBrand("AHS", "AHS1", "")->fullName, "High Sky") == 0);
+                assert(strcmp(resolveBrand("AHS", "AHS1", "CGLUP")->fullName, "Alberta Health") == 0);
+                assert(strcmp(resolveBrand("AHS", "AHS1", "N123AB")->fullName, "Other") == 0);
+                assert(resolveBrand("OTHER", "OTHER1", "") == nullptr);
+              }
+            '''
+            (directory / "test.cpp").write_text(source)
+            subprocess.run([compiler, "-std=c++17", "-I", str(include), str(directory / "test.cpp"), "-o", str(directory / "test")], check=True)
+            subprocess.run([str(directory / "test")], check=True)
+            del catalog["AHS"]
+            mapping.write_text(json.dumps(catalog))
+            generator.compile_catalog(mapping, sprites, include / "brand-sprites", include / "brand_sprites.h")
+            self.assertIn("constexpr size_t kBrandAliasCount = 0;", (include / "brand_sprites.h").read_text())
+            catalog["@AHS"]["aliases"] = ["AHS"]
+            mapping.write_text(json.dumps(catalog))
+            with self.assertRaisesRegex(ValueError, "cannot have aliases"):
+                generator.compile_catalog(mapping, sprites, include / "brand-sprites", include / "brand_sprites.h")
 
 
 if __name__ == "__main__":

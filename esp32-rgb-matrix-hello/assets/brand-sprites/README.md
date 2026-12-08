@@ -13,6 +13,11 @@ design. Multiple codes may share a PNG. Add optional `aliases` for other
 callsign prefixes, and `tailNumbers` for aircraft whose registration should
 take priority over their callsign.
 
+For a group that has no callsign prefix, start its key with `@`, such as
+`"@AHS"`. These reserved keys are matched **only** through `tailNumbers` and
+cannot claim airline codes or aliases. You can add as many such groups as
+needed; regular airline codes such as `"AHS"` remain available separately.
+
 PlatformIO regenerates `include/brand-sprites/<same-name>.h` and
 `include/brand_sprites.h` from the JSON and PNGs before a firmware build.
 The display stores these compact compiled sprites in flash; it does not load
