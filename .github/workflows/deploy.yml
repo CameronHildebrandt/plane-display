@@ -20,9 +20,16 @@ jobs:
       - uses: actions/setup-node@v6
         with:
           node-version: 22
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - run: python -m pip install Pillow
       - run: npm ci
       - run: npm test
       - run: python3 ../esp32-rgb-matrix-hello/tools/test_provision_board.py
+      - run: python3 ../esp32-rgb-matrix-hello/tools/generate_brand_sprites.py
+      - run: python3 ../esp32-rgb-matrix-hello/tools/test_brand_sprites.py
+      - run: python3 test/test_retire_firmware.py
 
   firmware-release:
     # Only reviewed main-branch code becomes a release candidate, whether
@@ -50,7 +57,7 @@ jobs:
             echo 'Start a new workflow run to allocate a new minor version.'
             exit 1
           fi
-          python -m pip install --upgrade platformio
+          python -m pip install --upgrade platformio Pillow
           pio run -e waveshare_esp32_s3_rgb_matrix_ota
           cp .pio/build/waveshare_esp32_s3_rgb_matrix_ota/firmware.bin firmware.bin
           sha256sum firmware.bin > firmware.bin.sha256

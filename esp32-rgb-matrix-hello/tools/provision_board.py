@@ -126,7 +126,7 @@ def safe_name(name):
 
 def create_state(version, name, latitude, longitude, radius, mac):
     if not re.fullmatch(r"\d{1,9}\.\d{1,10}", version):
-        raise ValueError("Choose a published firmware version such as 0.14")
+        raise ValueError("Choose a published firmware version such as 0.18")
     if not -90 <= latitude <= 90 or not -180 <= longitude <= 180 or not 1 <= radius <= 100:
         raise ValueError("Invalid location or radius")
     key = base64.urlsafe_b64encode(os.urandom(32)).decode().rstrip("=")

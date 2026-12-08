@@ -810,7 +810,7 @@ const DEBUG_PACKS = Object.freeze([
     ["WJA", "WestJet"], ["ACA", "Air Canada"], ["JZA", "Air Canada Jazz"], ["ROU", "Air Canada Rouge"], ["WEN", "WestJet Encore"], ["FLE", "Flair Airlines"], ["POE", "Porter Airlines"], ["TSC", "Air Transat"], ["AKT", "Canadian North"], ["CAV", "Calm Air"], ["AIE", "Air Inuit"], ["ANT", "Air North"], ["CRQ", "Air Creebec"], ["BLS", "Bearskin Airlines"], ["PCO", "Pacific Coastal"], ["GLR", "Central Mountain Air"], ["PAG", "Perimeter Aviation"], ["WSG", "Wasaya Airways"], ["PVL", "Provincial Airlines"], ["ASP", "Air Sprint"]
   ] },
   { id: "canadian-specialist", name: "Canadian cargo, charter & public service", entries: [
-    ["CGJ", "Cargojet"], ["MAL", "Morningstar Air Express"], ["PUL", "Purolator"], ["KFA", "KF Aerospace"], ["CNK", "Sunwest Aviation"], ["CWA", "CanWest Air"], ["STA", "STARS Air Ambulance"], ["CFC", "Royal Canadian Air Force"], ["RCMP", "RCMP Air Services"], ["SYB", "Skyservice"], ["HRT", "Chartright"], ["NRL", "Nolinor"], ["CHR", "Chrono Aviation"], ["KBA", "Kenn Borek Air"], ["TIN", "Air Tindi"], ["BFF", "Air Baffin"], ["HJT", "Helijet"], ["HBR", "Harbour Air"], ["PSC", "Pascan Aviation"], ["NWT", "North-Wright Airways"]
+    ["CGJ", "Cargojet"], ["MAL", "Morningstar Air Express"], ["PUL", "Purolator"], ["KFA", "KF Aerospace"], ["CNK", "Sunwest Aviation"], ["CWA", "CanWest Air"], ["STAR", "STARS Air Ambulance"], ["CFC", "Royal Canadian Air Force"], ["RCMP", "RCMP Air Services"], ["SYB", "Skyservice"], ["HRT", "Chartright"], ["NRL", "Nolinor"], ["CHR", "Chrono Aviation"], ["KBA", "Kenn Borek Air"], ["TIN", "Air Tindi"], ["BFF", "Air Baffin"], ["HJT", "Helijet"], ["HBR", "Harbour Air"], ["PSC", "Pascan Aviation"], ["NWT", "North-Wright Airways"]
   ] },
   { id: "us-mainline", name: "U.S. mainline & low-cost", entries: [
     ["AAL", "American Airlines"], ["DAL", "Delta Air Lines"], ["UAL", "United Airlines"], ["SWA", "Southwest Airlines"], ["ASA", "Alaska Airlines"], ["HAL", "Hawaiian Airlines"], ["JBU", "JetBlue"], ["FFT", "Frontier Airlines"], ["NKS", "Spirit Airlines"], ["AAY", "Allegiant Air"], ["MXY", "Breeze Airways"], ["VXP", "Avelo Airlines"], ["SCX", "Sun Country Airlines"], ["JSX", "JSX"], ["KAP", "Cape Air"], ["BTQ", "Boutique Air"], ["VTE", "Contour Airlines"], ["SKW", "SkyWest Airlines"], ["RPA", "Republic Airways"], ["QXE", "Horizon Air"]
@@ -1183,12 +1183,16 @@ async function getOpenSkyToken(env, fetcher) {
   return openSkyToken.value;
 }
 
+function callsignOperator(callsign) {
+  return callsign?.match(/^(STAR(?=\d|$)|[A-Z]{3})/)?.[1] || null;
+}
+
 function normalizeOpenSkyState(s, device) {
   const latitude = numberOrNull(s[6]), longitude = numberOrNull(s[5]);
   const distanceKm = haversineKm(device.latitude, device.longitude, latitude, longitude);
   if (distanceKm > device.radiusKm) return null;
   const callsign = typeof s[1] === "string" ? s[1].trim() : null;
-  const airline = callsign?.match(/^([A-Z]{3})/)?.[1] || null;
+  const airline = callsignOperator(callsign);
   return { airline, flightNumber: callsign, origin: "???", destination: "???", aircraftType: null, altFt: convert(s[7], 3.28084), verticalSpeedFpm: convert(s[11], 196.850394), speedKt: convert(s[9], 1.943844), trackDeg: numberOrNull(s[10]), registration: null, flightProgressPercent: null, latitude, longitude, distanceKm: round(distanceKm, 1), icao24: s[0] || null, lastContact: s[4] ? new Date(s[4] * 1000).toISOString() : null, source: "opensky" };
 }
 function normalizeAdsbLolState(a, device) {
@@ -1206,7 +1210,7 @@ function normalizeAdsbLolState(a, device) {
   if (a.dbFlags & 2) dataFlags.push("interesting");
   if (a.dbFlags & 4) dataFlags.push("pia");
   if (a.dbFlags & 8) dataFlags.push("ladd");
-  return { airline: registrationCallsign ? null : callsign?.match(/^([A-Z]{3})/)?.[1] || null, airlineName: null, airlineCountry: null, flightNumber: callsign, origin: "???", destination: "???", aircraftType: a.t || null, aircraftTypeName: null, aircraftManufacturer: null, registeredOwner: null, registeredOwnerCountry: null, altFt: numberOrNull(a.alt_baro), altGeomFt: numberOrNull(a.alt_geom), verticalSpeedFpm: numberOrNull(a.baro_rate ?? a.geom_rate), speedKt: numberOrNull(a.gs), trackDeg: numberOrNull(a.track), selectedAltitudeFt: numberOrNull(a.nav_altitude_mcp), selectedHeadingDeg: numberOrNull(a.nav_heading), registration, squawk: a.squawk || null, dataFlags, positionAgeSeconds: numberOrNull(a.seen_pos), signalStrengthDbfs: numberOrNull(a.rssi), flightProgressPercent: null, latitude, longitude, distanceKm: round(distanceKm, 1), icao24: a.hex || null, lastContact: numberOrNull(a.seen) === null ? null : new Date(Date.now() - a.seen * 1000).toISOString(), source: "adsb.lol" };
+  return { airline: registrationCallsign ? null : callsignOperator(callsign), airlineName: null, airlineCountry: null, flightNumber: callsign, origin: "???", destination: "???", aircraftType: a.t || null, aircraftTypeName: null, aircraftManufacturer: null, registeredOwner: null, registeredOwnerCountry: null, altFt: numberOrNull(a.alt_baro), altGeomFt: numberOrNull(a.alt_geom), verticalSpeedFpm: numberOrNull(a.baro_rate ?? a.geom_rate), speedKt: numberOrNull(a.gs), trackDeg: numberOrNull(a.track), selectedAltitudeFt: numberOrNull(a.nav_altitude_mcp), selectedHeadingDeg: numberOrNull(a.nav_heading), registration, squawk: a.squawk || null, dataFlags, positionAgeSeconds: numberOrNull(a.seen_pos), signalStrengthDbfs: numberOrNull(a.rssi), flightProgressPercent: null, latitude, longitude, distanceKm: round(distanceKm, 1), icao24: a.hex || null, lastContact: numberOrNull(a.seen) === null ? null : new Date(Date.now() - a.seen * 1000).toISOString(), source: "adsb.lol" };
 }
 function normalizeTrackedAdsbLolState(a, device, tracked) {
   const flight = normalizeAdsbLolState({ ...a, dst: undefined }, { ...device, radiusKm: Infinity });
@@ -1356,7 +1360,7 @@ export class D1Store {
   async getProviderHealth(since) { const { results } = await this.db.prepare("SELECT hour, provider, outcome, requests FROM provider_health_hourly WHERE hour >= ? ORDER BY hour").bind(Math.floor(since / 3600) * 3600).all(); return results; }
   async setFirmwareChannel(id, channel, now) { await this.db.prepare("UPDATE devices SET firmware_channel=?, updated_at=? WHERE id=?").bind(channel, now, id).run(); return this.getDevice(id); }
   async noteDeviceCheckin(id, version, now) { await this.db.prepare("UPDATE devices SET last_firmware_version=?, last_seen_at=? WHERE id=?").bind(version, now, id).run(); }
-  async listFirmwareBuilds() { const { results } = await this.db.prepare("SELECT label, version, url, sha256, commit_sha AS commitSha, created_at AS createdAt FROM firmware_builds ORDER BY version DESC").all(); return results; }
+  async listFirmwareBuilds() { const { results } = await this.db.prepare("SELECT label, version, url, sha256, commit_sha AS commitSha, created_at AS createdAt FROM firmware_builds WHERE hidden = 0 ORDER BY version DESC").all(); return results; }
   async getFirmwareTarget(id) { return await this.db.prepare("SELECT b.label, b.version, b.url, b.sha256, d.id AS deploymentId FROM firmware_deployments d JOIN firmware_builds b ON b.label=d.build_label WHERE d.device_id=? ORDER BY d.id DESC LIMIT 1").bind(id).first(); }
   async deployFirmware(ids, label, now) { await this.db.batch(ids.map(id => this.db.prepare("INSERT INTO firmware_deployments (device_id, build_label, created_at) VALUES (?, ?, ?)").bind(id, label, now))); }
   async putDeviceDiagnostics(id, data, now) { await this.db.prepare("INSERT INTO device_diagnostics (device_id, diagnostics_json, reported_at) VALUES (?, ?, ?) ON CONFLICT(device_id) DO UPDATE SET diagnostics_json=excluded.diagnostics_json, reported_at=excluded.reported_at").bind(id, JSON.stringify(data), now).run(); }

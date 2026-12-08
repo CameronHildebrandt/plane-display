@@ -193,6 +193,22 @@ test("older firmware remains selectable as the catalog grows, without changing o
   assert.equal((await store.getFirmwareTarget("other")).label, "0.25");
 });
 
+test("retired firmware is hidden and cannot be selected", async () => {
+  const { store } = await setup();
+  store.firmwareBuilds = [
+    { label: "0.16", version: 16, hidden: true },
+    { label: "0.18", version: 18, hidden: false },
+  ];
+  const token = "retired-firmware-session-123456789012345678901234567890";
+  await store.createAdminSession(await hash(token), "admin", Math.floor(Date.now() / 1000) + 60);
+  const headers = { Cookie: `plane_admin_session=${token}` };
+  const fleet = await (await handle(request("/admin/api/fleet", { headers }), store, {})).json();
+  assert.deepEqual(fleet.firmwareBuilds.map(build => build.label), ["0.18"]);
+  const response = await handle(request("/admin/api/firmware/deploy", { method: "POST", headers, body: JSON.stringify({ deviceId: "test", label: "0.16" }) }), store, {});
+  assert.equal(response.status, 404);
+  assert.equal(await store.getFirmwareTarget("test"), null);
+});
+
 test("fleet admin sign-in starts with a registered passkey and does not expose fleet data anonymously", async () => {
   const { store } = await setup();
   await store.addAdminPasskey({ credentialId: "credential-test", publicKey: "AQID", counter: 0, transports: [], createdAt: 1, lastUsedAt: null });
@@ -386,6 +402,32 @@ test("a debug pack returns a full stable brand-test roster without calling a pro
   assert.equal(body.flights.length, 20);
   assert.deepEqual(body.flights.slice(0, 10).map(flight => flight.flightNumber), ["WJA1", "ACA2", "JZA3", "ROU4", "WEN5", "FLE6", "POE7", "TSC8", "AKT9", "CAV10"]);
   assert.equal(new Set(body.flights.map(flight => flight.icao24)).size, 20);
+});
+
+test("the specialist debug pack uses STAR for STARS, never STA", async () => {
+  const { store, key } = await setup();
+  await store.updateSettings("test", { debugMode: "canadian-specialist" });
+  const response = await handle(request("/flightdata", { headers: { "X-Device-Key": key } }), store, { fetch: async () => { throw new Error("debug mode must not fetch live data"); } });
+  const flights = (await response.json()).flights;
+  assert.equal(flights.length, 20);
+  assert.equal(flights.find(flight => flight.airlineName === "STARS Air Ambulance").flightNumber, "STAR7");
+  assert.equal(flights.find(flight => flight.airlineName === "STARS Air Ambulance").airline, "STAR");
+  assert.equal(flights.some(flight => flight.airline === "STA" || /^STA\d/.test(flight.flightNumber)), false);
+});
+
+test("live callsigns distinguish STAR helicopters from STA flights", async () => {
+  const { store, key } = await setup();
+  const source = { fetch: async url => {
+    if (String(url).includes("api.adsb.lol/v2/point")) return Response.json({ ac: [
+      { hex: "star01", flight: "STAR1", t: "B407", lat: 53.6, lon: -113.6 },
+      { hex: "sta001", flight: "STA1", t: "C172", lat: 53.6, lon: -113.6 }
+    ] });
+    return new Response("{}", { status: 404 });
+  } };
+  const response = await handle(request("/flightdata", { headers: { "X-Device-Key": key } }), store, source);
+  const flights = (await response.json()).flights;
+  assert.equal(flights.find(flight => flight.flightNumber === "STAR1").airline, "STAR");
+  assert.equal(flights.find(flight => flight.flightNumber === "STA1").airline, "STA");
 });
 
 test("D1 keeps the selected debug pack identifier instead of collapsing it to a boolean", async () => {

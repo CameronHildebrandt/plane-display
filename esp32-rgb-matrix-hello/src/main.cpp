@@ -21,25 +21,8 @@
 #include "airport_cities.h"
 #include "aircraft_sprites.h"
 #include "aircraft_type_sprites.h"
-#include "air_canada_logo_32.h"
-#include "air_canada_jazz_logo_32.h"
-#include "alberta_health_logo_32.h"
-#include "flair_logo_32.h"
-#include "cargojet_logo_32.h"
-#include "canwest_air_logo_32.h"
-#include "central_mountain_air_logo_32.h"
-#include "coywolf_aviation_logo_32.h"
-#include "airsprint_logo_32.h"
-#include "alberta_health_logo_32.h"
-#include "north_cariboo_air_logo_32.h"
-#include "porter_logo_32.h"
-#include "rcaf_roundel_32.h"
-#include "sunwest_logo_32.h"
-#include "stars_logo_32.h"
-#include "klm_logo_32.h"
+#include "brand_resolver.h"
 #include "unknown_brand_globe_32.h"
-#include "westjet_logo_32.h"
-#include "us_military_roundel_32.h"
 
 #if __has_include("local_secrets.h")
 #include "local_secrets.h"
@@ -344,27 +327,6 @@ struct Route {
   float flightProgressPercent;
   bool pendingRemoval;
 };
-
-enum class TailOverrideLogo : uint8_t { None, AlbertaHealth };
-
-// Registration data takes priority over a callsign: it is a stronger identity
-// signal for aircraft that do not use a branded callsign. Add future special
-// aircraft here; this is intentionally a data table rather than carrier logic.
-struct TailOverride {
-  const char* registration;
-  const char* operatorName;
-  const uint8_t* brandColor;
-  TailOverrideLogo logo;
-};
-
-constexpr TailOverride kTailOverrides[] = {
-    {"C-GLUD", "Alberta Health Services", kAlbertaHealthBrandColor, TailOverrideLogo::AlbertaHealth},
-    {"C-GLUL", "Alberta Health Services", kAlbertaHealthBrandColor, TailOverrideLogo::AlbertaHealth},
-    {"C-GLUN", "Alberta Health Services", kAlbertaHealthBrandColor, TailOverrideLogo::AlbertaHealth},
-    {"C-GLUP", "Alberta Health Services", kAlbertaHealthBrandColor, TailOverrideLogo::AlbertaHealth},
-    {"C-FSUG", "Alberta Health Services", kAlbertaHealthBrandColor, TailOverrideLogo::AlbertaHealth},
-};
-constexpr size_t kTailOverrideCount = sizeof(kTailOverrides) / sizeof(kTailOverrides[0]);
 
 Route routes[kMaxRoutableFlights];
 Route refreshedRoutes[kMaxRoutableFlights];
@@ -1185,405 +1147,37 @@ void drawOperatorLogoPixel(int16_t x, int16_t y, uint16_t color) {
   if (brandSweepPaintsPixel(x, y)) matrix.drawPixel(x, y, color);
 }
 
-void drawWestJetLogo(int16_t x, int16_t y) {
-  for (uint8_t row = 0; row < 32; ++row) for (uint8_t column = 0; column < 32; ++column) {
-    const uint8_t index = pgm_read_byte(&kWestJetLogoPixels[row][column]) - '0';
-    if (!index) continue;
-    const uint8_t red = pgm_read_byte(&kWestJetLogoPalette[index][0]);
-    const uint8_t green = pgm_read_byte(&kWestJetLogoPalette[index][1]);
-    const uint8_t blue = pgm_read_byte(&kWestJetLogoPalette[index][2]);
-    drawOperatorLogoPixel(x + column, y + row, matrix.color565(red, green, blue));
-  }
-}
-
-void drawCargojetLogo(int16_t x, int16_t y) {
-  for (uint8_t row = 0; row < 32; ++row) for (uint8_t column = 0; column < 32; ++column) {
-    const uint8_t index = pgm_read_byte(&kCargojetLogoPixels[row][column]) - '0';
-    if (!index) continue;
-    const uint8_t red = pgm_read_byte(&kCargojetLogoPalette[index][0]);
-    const uint8_t green = pgm_read_byte(&kCargojetLogoPalette[index][1]);
-    const uint8_t blue = pgm_read_byte(&kCargojetLogoPalette[index][2]);
-    drawOperatorLogoPixel(x + column, y + row, matrix.color565(red, green, blue));
-  }
-}
-
-void drawAlbertaHealthLogo(int16_t x, int16_t y) {
-  for (uint8_t row = 0; row < 32; ++row) {
-    for (uint8_t column = 0; column < 32; ++column) {
-      const uint8_t index = pgm_read_byte(&kAlbertaHealthLogoPixels[row][column]);
-      if (!index) continue;
-      const uint8_t red = pgm_read_byte(&kAlbertaHealthLogoPalette[index][0]);
-      const uint8_t green = pgm_read_byte(&kAlbertaHealthLogoPalette[index][1]);
-      const uint8_t blue = pgm_read_byte(&kAlbertaHealthLogoPalette[index][2]);
-      // The source palette is sRGB (#009D4D green, #005CB9 blue). Route it
-      // through the panel's physical red/blue channel correction just like
-      // every other calibrated operator logo.
-      drawOperatorLogoPixel(x + column, y + row, visibleColor(red, green, blue));
-    }
-  }
-}
-
-uint64_t readRcafMask(const uint64_t* masks, uint8_t row) {
-  // ESP32's PROGMEM helpers expose 32-bit reads; combine the two native words
-  // that make up one 33-bit raster row.
-  const uint32_t* words = reinterpret_cast<const uint32_t*>(&masks[row]);
-  return static_cast<uint64_t>(pgm_read_dword(words)) |
-         (static_cast<uint64_t>(pgm_read_dword(words + 1)) << 32);
-}
-
-void drawRcafLogo(int16_t x, int16_t y) {
-  const uint16_t navy = visibleColor(kRcafNavy[0], kRcafNavy[1], kRcafNavy[2]);
-  const uint16_t white = matrix.color565(255, 255, 255);
-  const uint16_t red = visibleColor(kRcafRed[0], kRcafRed[1], kRcafRed[2]);
-  for (uint8_t row = 0; row < 33; ++row) {
-    const uint64_t navyPixels = readRcafMask(kRcafRoundelNavyMask, row);
-    const uint64_t whitePixels = readRcafMask(kRcafRoundelWhiteMask, row);
-    const uint64_t redPixels = readRcafMask(kRcafRoundelRedMask, row);
-    for (uint8_t column = 0; column < 33; ++column) {
-      const uint64_t bit = 1ULL << (32 - column);
-      if (navyPixels & bit) drawOperatorLogoPixel(x + column, y + row, navy);
-      else if (whitePixels & bit) drawOperatorLogoPixel(x + column, y + row, white);
-      else if (redPixels & bit) drawOperatorLogoPixel(x + column, y + row, red);
-    }
-  }
-}
-
-bool isAirCanadaFlight(const Route& route) {
-  // Flight feeds use either the IATA prefix (AC) or the ICAO prefix (ACA).
-  return strncmp(route.operatorCode, "ACA", 3) == 0 || strncmp(route.flightNumber, "AC", 2) == 0;
-}
-
-bool registrationsMatch(const char* first, const char* second) {
-  // Providers vary between C-GLUN and CGLUN. Compare the meaningful letters
-  // and digits only so a formatting difference never loses an override.
-  if (!first || !*first) return false;
-  while (*first || *second) {
-    while (*first && !isalnum(static_cast<unsigned char>(*first))) ++first;
-    while (*second && !isalnum(static_cast<unsigned char>(*second))) ++second;
-    if (toupper(static_cast<unsigned char>(*first)) != toupper(static_cast<unsigned char>(*second))) {
-      return false;
-    }
-    if (!*first) return true;
-    ++first;
-    ++second;
-  }
-  return true;
-}
-
-const TailOverride* tailOverrideFor(const Route& route) {
-  for (size_t index = 0; index < kTailOverrideCount; ++index) {
-    // A few private/medical aircraft broadcast their registration as the
-    // callsign. Treat that exact registration-form callsign as the same strong
-    // identity when the dedicated registration field is omitted by a feed.
-    if (registrationsMatch(route.registration, kTailOverrides[index].registration) ||
-        registrationsMatch(route.flightNumber, kTailOverrides[index].registration)) {
-      return &kTailOverrides[index];
-    }
-  }
-  return nullptr;
-}
-
-bool isAirCanadaJazzFlight(const Route& route) {
-  return strncmp(route.operatorCode, "JZA", 3) == 0 || strncmp(route.flightNumber, "JZA", 3) == 0;
-}
-
-bool isFlairFlight(const Route& route) {
-  return strncmp(route.operatorCode, "FLE", 3) == 0 || strncmp(route.flightNumber, "FLE", 3) == 0;
-}
-
-bool isCargojetFlight(const Route& route) {
-  return strncmp(route.operatorCode, "CJT", 3) == 0 || strncmp(route.flightNumber, "CJT", 3) == 0;
-}
-
-bool isRcafFlight(const Route& route) {
-  // CFC is the RCAF's standard ADS-B callsign prefix. The numeric military
-  // registration (such as 330004) is not used for carrier identification.
-  return strncmp(route.operatorCode, "CFC", 3) == 0 || strncmp(route.flightNumber, "CFC", 3) == 0;
-}
-
-bool isNorthCaribooAirFlight(const Route& route) {
-  return strncmp(route.operatorCode, "NCB", 3) == 0 || strncmp(route.flightNumber, "NCB", 3) == 0;
-}
-
-bool isWestJetFlight(const Route& route) {
-  return strncmp(route.operatorCode, "WJA", 3) == 0 || strncmp(route.operatorCode, "WEN", 3) == 0 ||
-         strncmp(route.flightNumber, "WJA", 3) == 0 || strncmp(route.flightNumber, "WEN", 3) == 0 ||
-         strncmp(route.flightNumber, "WS", 2) == 0;
-}
-
-bool isCanWestFlight(const Route& route) {
-  return strncmp(route.operatorCode, "CWA", 3) == 0 || strncmp(route.flightNumber, "CWA", 3) == 0;
-}
-
-bool isCentralMountainAirFlight(const Route& route) {
-  return strncmp(route.operatorCode, "GLR", 3) == 0 || strncmp(route.flightNumber, "GLR", 3) == 0;
-}
-
-bool isCoywolfFlight(const Route& route) {
-  return strncmp(route.operatorCode, "WPK", 3) == 0 || strncmp(route.flightNumber, "WPK", 3) == 0;
-}
-
-bool isAirSprintFlight(const Route& route) {
-  return strncmp(route.operatorCode, "ASP", 3) == 0 || strncmp(route.flightNumber, "ASP", 3) == 0;
-}
-
-bool isPorterFlight(const Route& route) {
-  return strncmp(route.operatorCode, "POE", 3) == 0 || strncmp(route.flightNumber, "POE", 3) == 0;
-}
-
-bool isSunwestFlight(const Route& route) {
-  return strncmp(route.operatorCode, "CNK", 3) == 0 || strncmp(route.flightNumber, "CNK", 3) == 0;
-}
-
-bool isStarsFlight(const Route& route) {
-  return strncmp(route.operatorCode, "STAR", 4) == 0 || strncmp(route.flightNumber, "STAR", 4) == 0;
-}
-
-bool isKlmFlight(const Route& route) {
-  return strncmp(route.operatorCode, "KLM", 3) == 0 || strncmp(route.flightNumber, "KL", 2) == 0;
-}
-
-bool isUsMilitaryFlight(const Route& route) {
-  return strncmp(route.operatorCode, "USM", 3) == 0 || strncmp(route.operatorCode, "RCH", 3) == 0 ||
-         strncmp(route.operatorCode, "CNV", 3) == 0 || strncmp(route.operatorCode, "GKA", 3) == 0 ||
-         strncmp(route.flightNumber, "USM", 3) == 0 || strncmp(route.flightNumber, "RCH", 3) == 0;
-}
-
-bool isOperator(const Route& route, const char* code) {
-  return strncmp(route.operatorCode, code, 3) == 0 || strncmp(route.flightNumber, code, 3) == 0;
+const BrandDefinition* brandForRoute(const Route& route) {
+  return resolveBrand(route.operatorCode, route.flightNumber, route.registration);
 }
 
 const char* airlineName(const Route& route) {
-  if (const TailOverride* override = tailOverrideFor(route)) return override->operatorName;
-  if (isWestJetFlight(route)) return strncmp(route.operatorCode, "WEN", 3) == 0 ||
-                                      strncmp(route.flightNumber, "WEN", 3) == 0
-                                      ? "WestJet Encore" : "WestJet";
-  if (isAirCanadaJazzFlight(route)) return "Air Canada Jazz";
-  if (isAirCanadaFlight(route)) return "Air Canada";
-  if (isFlairFlight(route)) return "Flair Airlines";
-  if (isCargojetFlight(route)) return "Cargojet";
-  if (isRcafFlight(route)) return "Royal Canadian Air Force";
-  if (isNorthCaribooAirFlight(route)) return "North Cariboo Air";
-  if (isPorterFlight(route)) return "Porter";
-  if (isCanWestFlight(route)) return "CanWest Air";
-  if (isCentralMountainAirFlight(route)) return "Central Mountain Air";
-  if (isCoywolfFlight(route)) return "Coywolf Aviation";
-  if (isAirSprintFlight(route)) return "AirSprint";
-  if (isRcafFlight(route)) return "Royal Canadian Air Force";
-  if (isSunwestFlight(route)) return "Sunwest Aviation";
-  if (isStarsFlight(route)) return "Stars Air Ambulance";
-  if (isKlmFlight(route)) return "Koninklijke Luchtvaart Maatschappij";
-  if (isUsMilitaryFlight(route)) return "United States Military";
+  if (const BrandDefinition* brand = brandForRoute(route)) return brand->fullName;
   return route.operatorCode[0] ? route.operatorCode : "";
 }
 
 void operatorBrandRgb(const Route& route, uint8_t& red, uint8_t& green, uint8_t& blue) {
-  if (const TailOverride* override = tailOverrideFor(route)) {
-    red = override->brandColor[0]; green = override->brandColor[1]; blue = override->brandColor[2];
-  } else if (isAirCanadaJazzFlight(route) || isAirCanadaFlight(route)) {
-    red = kAirCanadaBrandColor[0]; green = kAirCanadaBrandColor[1]; blue = kAirCanadaBrandColor[2];
-  } else if (isFlairFlight(route)) {
-    red = kFlairBrandColor[0]; green = kFlairBrandColor[1]; blue = kFlairBrandColor[2];
-  } else if (isCargojetFlight(route)) {
-    red = 237; green = 27; blue = 45;  // Cargojet red, #ED1B2D.
-  } else if (isRcafFlight(route)) {
-    red = kRcafNavy[0]; green = kRcafNavy[1]; blue = kRcafNavy[2];  // #012169.
-  } else if (isNorthCaribooAirFlight(route)) {
-    red = kNorthCaribooAirBrandColor[0]; green = kNorthCaribooAirBrandColor[1]; blue = kNorthCaribooAirBrandColor[2];
-  } else if (isCanWestFlight(route)) {
-    red = kCanWestBrandColor[0]; green = kCanWestBrandColor[1]; blue = kCanWestBrandColor[2];
-  } else if (isCentralMountainAirFlight(route)) {
-    red = kCentralMountainAirBrandColor[0]; green = kCentralMountainAirBrandColor[1]; blue = kCentralMountainAirBrandColor[2];
-  } else if (isCoywolfFlight(route)) {
-    red = kCoywolfBrandColor[0]; green = kCoywolfBrandColor[1]; blue = kCoywolfBrandColor[2];
-  } else if (isAirSprintFlight(route)) {
-    red = kAirSprintBrandColor[0]; green = kAirSprintBrandColor[1]; blue = kAirSprintBrandColor[2];
-  } else if (isRcafFlight(route)) {
-    red = 0; green = 59; blue = 113;  // RCAF roundel/navy blue.
-  } else if (isPorterFlight(route)) {
-    red = kPorterBrandColor[0]; green = kPorterBrandColor[1]; blue = kPorterBrandColor[2];
-  } else if (isSunwestFlight(route)) {
-    red = kSunwestBrandColor[0]; green = kSunwestBrandColor[1]; blue = kSunwestBrandColor[2];
-  } else if (isStarsFlight(route)) {
-    red = kStarsBrandColor[0]; green = kStarsBrandColor[1]; blue = kStarsBrandColor[2];
-  } else if (isKlmFlight(route)) {
-    red = kKlmBrandColor[0]; green = kKlmBrandColor[1]; blue = kKlmBrandColor[2];
-  } else if (isUsMilitaryFlight(route)) {
-    red = 0; green = 40; blue = 104;  // Roundel navy.
-  } else if (isWestJetFlight(route)) {
-    red = 0; green = 170; blue = 166;  // WestJet teal, #00AAA6.
-  } else {
-    // Keep the two-row ticket area reserved, but leave it unlit when we do
-    // not know the operator rather than implying a generic white brand.
-    red = 0; green = 0; blue = 0;
-  }
+  const BrandDefinition* brand = brandForRoute(route);
+  red = brand ? brand->color[0] : 0;
+  green = brand ? brand->color[1] : 0;
+  blue = brand ? brand->color[2] : 0;
 }
 
-void drawAirCanadaLogo(int16_t x, int16_t y) {
-  // The HUB75 panel has red and blue physically swapped. Keep the stored brand
-  // value conventional (#F01428), then swap only at panel-output time.
-  const uint16_t red = matrix.color565(kAirCanadaBrandColor[2], kAirCanadaBrandColor[1],
-                                       kAirCanadaBrandColor[0]);
-  for (uint8_t row = 0; row < 32; ++row) {
-    const uint32_t pixels = pgm_read_dword(&kAirCanadaLogoMask[row]);
-    for (uint8_t column = 0; column < 32; ++column) {
-      if (pixels & (1UL << (31 - column))) drawOperatorLogoPixel(x + column, y + row, red);
-    }
-  }
-}
-
-void drawAirCanadaJazzLogo(int16_t x, int16_t y) {
-  const uint16_t red = visibleColor(kAirCanadaBrandColor[0], kAirCanadaBrandColor[1],
-                                    kAirCanadaBrandColor[2]);
-  for (uint8_t row = 0; row < 32; ++row) {
-    const uint32_t pixels = pgm_read_dword(&kAirCanadaJazzLogoMask[row]);
-    for (uint8_t column = 0; column < 32; ++column) {
-      if (pixels & (1UL << (31 - column))) drawOperatorLogoPixel(x + column, y + row, red);
-    }
-  }
-}
-
-void drawFlairLogo(int16_t x, int16_t y) {
-  const uint16_t green = visibleColor(kFlairBrandColor[0], kFlairBrandColor[1], kFlairBrandColor[2]);
-  for (uint8_t row = 0; row < 32; ++row) {
-    const uint32_t pixels = pgm_read_dword(&kFlairLogoMask[row]);
-    for (uint8_t column = 0; column < 32; ++column) {
-      const uint32_t bit = 1UL << (31 - column);
-      if (pixels & bit) drawOperatorLogoPixel(x + column, y + row, green);
-    }
-  }
-}
-
-void drawCanWestLogo(int16_t x, int16_t y) {
-  const uint16_t orange = visibleColor(kCanWestBrandColor[0], kCanWestBrandColor[1],
-                                       kCanWestBrandColor[2]);
-  const uint16_t blue = visibleColor(kCanWestWordmarkColor[0], kCanWestWordmarkColor[1],
-                                     kCanWestWordmarkColor[2]);
-  for (uint8_t row = 0; row < 32; ++row) {
-    const uint32_t orangePixels = pgm_read_dword(&kCanWestLogoMask[row][0]);
-    const uint32_t bluePixels = pgm_read_dword(&kCanWestLogoMask[row][1]);
-    for (uint8_t column = 0; column < 32; ++column) {
-      const uint32_t bit = 1UL << (31 - column);
-      if (orangePixels & bit) drawOperatorLogoPixel(x + column, y + row, orange);
-      else if (bluePixels & bit) drawOperatorLogoPixel(x + column, y + row, blue);
-    }
-  }
-}
-
-void drawCentralMountainAirLogo(int16_t x, int16_t y) {
-  const uint16_t red = visibleColor(kCentralMountainAirBrandColor[0],
-                                    kCentralMountainAirBrandColor[1],
-                                    kCentralMountainAirBrandColor[2]);
-  for (uint8_t row = 0; row < 32; ++row) {
-    const uint32_t pixels = pgm_read_dword(&kCentralMountainAirLogoMask[row]);
-    for (uint8_t column = 0; column < 32; ++column) {
-      if (pixels & (1UL << (31 - column))) drawOperatorLogoPixel(x + column, y + row, red);
-    }
-  }
-}
-
-void drawCoywolfLogo(int16_t x, int16_t y) {
-  const uint16_t orange = visibleColor(kCoywolfBrandColor[0], kCoywolfBrandColor[1],
-                                       kCoywolfBrandColor[2]);
-  const uint16_t grey = visibleColor(kCoywolfWolfColor[0], kCoywolfWolfColor[1],
-                                     kCoywolfWolfColor[2]);
-  for (uint8_t row = 0; row < 32; ++row) {
-    const uint32_t orangePixels = pgm_read_dword(&kCoywolfLogoMask[row][0]);
-    const uint32_t greyPixels = pgm_read_dword(&kCoywolfLogoMask[row][1]);
-    for (uint8_t column = 0; column < 32; ++column) {
-      const uint32_t bit = 1UL << (31 - column);
-      if (orangePixels & bit) drawOperatorLogoPixel(x + column, y + row, orange);
-      else if (greyPixels & bit) drawOperatorLogoPixel(x + column, y + row, grey);
-    }
-  }
-}
-
-void drawAirSprintLogo(int16_t x, int16_t y) {
-  const uint16_t blue = visibleColor(kAirSprintBrandColor[0], kAirSprintBrandColor[1],
-                                     kAirSprintBrandColor[2]);
-  for (uint8_t row = 0; row < 32; ++row) {
-    const uint32_t pixels = pgm_read_dword(&kAirSprintLogoMask[row]);
-    for (uint8_t column = 0; column < 32; ++column) {
-      if (pixels & (1UL << (31 - column))) drawOperatorLogoPixel(x + column, y + row, blue);
-    }
-  }
-}
-
-void drawNorthCaribooAirLogo(int16_t x, int16_t y) {
-  const uint16_t gold = visibleColor(kNorthCaribooAirBrandColor[0],
-                                     kNorthCaribooAirBrandColor[1],
-                                     kNorthCaribooAirBrandColor[2]);
-  for (uint8_t row = 0; row < 32; ++row) {
-    const uint32_t pixels = pgm_read_dword(&kNorthCaribooAirLogoMask[row]);
-    for (uint8_t column = 0; column < 32; ++column) {
-      if (pixels & (1UL << (31 - column))) drawOperatorLogoPixel(x + column, y + row, gold);
-    }
-  }
-}
-
-void drawPorterLogo(int16_t x, int16_t y) {
-  const uint16_t white = matrix.color565(255, 255, 255);
-  const uint16_t blue = visibleColor(kPorterBrandColor[0], kPorterBrandColor[1],
-                                     kPorterBrandColor[2]);
-  for (uint8_t row = 0; row < 32; ++row) {
-    const uint32_t whitePixels = pgm_read_dword(&kPorterLogoMask[row][0]);
-    const uint32_t bluePixels = pgm_read_dword(&kPorterLogoMask[row][1]);
-    // The owl is bilaterally symmetrical. Mirror the authored left half at
-    // render time so a one-pixel rasterisation wobble can never skew its face.
-    for (uint8_t column = 0; column < 16; ++column) {
-      const uint32_t bit = 1UL << (31 - column);
-      const uint16_t color = whitePixels & bit ? white : bluePixels & bit ? blue : 0;
-      if (color) {
-        drawOperatorLogoPixel(x + column, y + row, color);
-        drawOperatorLogoPixel(x + 31 - column, y + row, color);
-      }
-    }
-  }
-}
-
-void drawSunwestLogo(int16_t x, int16_t y) {
-  const uint16_t red = visibleColor(kSunwestBrandColor[0], kSunwestBrandColor[1],
-                                    kSunwestBrandColor[2]);
-  const uint16_t navy = visibleColor(kSunwestNavyColor[0], kSunwestNavyColor[1],
-                                     kSunwestNavyColor[2]);
-  for (uint8_t row = 0; row < 32; ++row) {
-    const uint32_t redPixels = pgm_read_dword(&kSunwestLogoMask[row][0]);
-    const uint32_t navyPixels = pgm_read_dword(&kSunwestLogoMask[row][1]);
-    for (uint8_t column = 0; column < 32; ++column) {
-      const uint32_t bit = 1UL << (31 - column);
-      if (redPixels & bit) drawOperatorLogoPixel(x + column, y + row, red);
-      else if (navyPixels & bit) drawOperatorLogoPixel(x + column, y + row, navy);
-    }
-  }
-}
-
-void drawStarsLogo(int16_t x, int16_t y) {
-  const uint16_t red = visibleColor(kStarsBrandColor[0], kStarsBrandColor[1],
-                                    kStarsBrandColor[2]);
-  for (uint8_t row = 0; row < 32; ++row) {
-    const uint32_t pixels = pgm_read_dword(&kStarsLogoMask[row]);
-    for (uint8_t column = 0; column < 32; ++column) {
-      if (pixels & (1UL << (31 - column))) drawOperatorLogoPixel(x + column, y + row, red);
-    }
-  }
-}
-
-void drawKlmLogo(int16_t x, int16_t y) {
-  const uint16_t blue = visibleColor(kKlmBrandColor[0], kKlmBrandColor[1], kKlmBrandColor[2]);
-  for (uint8_t row = 0; row < 32; ++row) {
-    const uint32_t pixels = pgm_read_dword(&kKlmLogoMask[row]);
-    for (uint8_t column = 0; column < 32; ++column) {
-      if (pixels & (1UL << (31 - column))) drawOperatorLogoPixel(x + column, y + row, blue);
-    }
-  }
-}
-
-void drawUsMilitaryLogo(int16_t x, int16_t y) {
-  const uint16_t colors[3] = {visibleColor(5, 25, 105), matrix.color565(255, 255, 255), visibleColor(220, 20, 30)};
-  for (uint8_t row = 0; row < 32; ++row) for (uint8_t column = 0; column < 32; ++column) {
-    const uint32_t bit = 1UL << (31 - column);
-    for (uint8_t color = 0; color < 3; ++color) {
-      if (pgm_read_dword(&kUsMilitaryRoundelMask[row][color]) & bit) { drawOperatorLogoPixel(x + column, y + row, colors[color]); break; }
+void drawBrandSprite(const BrandSprite& sprite, int16_t x, int16_t y) {
+  // The 33px roundel occupies the shared gutter so its centre remains exact.
+  if (sprite.width == 33) --x;
+  for (uint8_t row = 0; row < sprite.height; ++row) {
+    for (uint8_t column = 0; column < sprite.width; ++column) {
+      const size_t position = static_cast<size_t>(row) * sprite.width + column;
+      const uint8_t* rgba = sprite.indexed
+          ? sprite.palette + static_cast<size_t>(pgm_read_byte(sprite.pixels + position)) * 4
+          : sprite.pixels + position * 4;
+      const uint8_t alpha = pgm_read_byte(rgba + 3);
+      if (!alpha) continue;
+      const uint8_t red = (static_cast<uint16_t>(pgm_read_byte(rgba)) * alpha + 127) / 255;
+      const uint8_t green = (static_cast<uint16_t>(pgm_read_byte(rgba + 1)) * alpha + 127) / 255;
+      const uint8_t blue = (static_cast<uint16_t>(pgm_read_byte(rgba + 2)) * alpha + 127) / 255;
+      drawOperatorLogoPixel(x + column, y + row, visibleColor(red, green, blue));
     }
   }
 }
@@ -1606,45 +1200,12 @@ void drawUnknownBrandGlobe(int16_t x, int16_t y) {
 }
 
 void drawOperatorLogo(const Route& route, int16_t x, int16_t y) {
-  if (const TailOverride* override = tailOverrideFor(route)) {
-    if (override->logo == TailOverrideLogo::AlbertaHealth) drawAlbertaHealthLogo(x, y);
-  } else if (isAirCanadaJazzFlight(route)) drawAirCanadaJazzLogo(x, y);
-  else if (isAirCanadaFlight(route)) drawAirCanadaLogo(x, y);
-  else if (isFlairFlight(route)) drawFlairLogo(x, y);
-  else if (isCargojetFlight(route)) drawCargojetLogo(x, y);
-  else if (isRcafFlight(route)) drawRcafLogo(0, y);
-  else if (isCanWestFlight(route)) drawCanWestLogo(x, y);
-  else if (isCentralMountainAirFlight(route)) drawCentralMountainAirLogo(x, y);
-  else if (isCoywolfFlight(route)) drawCoywolfLogo(x, y);
-  else if (isAirSprintFlight(route)) drawAirSprintLogo(x, y);
-  else if (isNorthCaribooAirFlight(route)) drawNorthCaribooAirLogo(x, y);
-  else if (isPorterFlight(route)) drawPorterLogo(x, y);
-  else if (isSunwestFlight(route)) drawSunwestLogo(x, y);
-  else if (isStarsFlight(route)) drawStarsLogo(x, y);
-  else if (isKlmFlight(route)) drawKlmLogo(x, y);
-  else if (isUsMilitaryFlight(route)) drawUsMilitaryLogo(x, y);
-  else if (isWestJetFlight(route)) drawWestJetLogo(x, y);
+  if (const BrandDefinition* brand = brandForRoute(route)) drawBrandSprite(*brand->sprite, x, y);
   else drawUnknownBrandGlobe(x, y);
 }
 
 const char* brandIdentity(const Route& route) {
-  if (tailOverrideFor(route)) return "alberta-health";
-  if (isAirCanadaJazzFlight(route)) return "air-canada-jazz";
-  if (isAirCanadaFlight(route)) return "air-canada";
-  if (isFlairFlight(route)) return "flair";
-  if (isCargojetFlight(route)) return "cargojet";
-  if (isRcafFlight(route)) return "rcaf";
-  if (isCanWestFlight(route)) return "canwest";
-  if (isCentralMountainAirFlight(route)) return "central-mountain";
-  if (isCoywolfFlight(route)) return "coywolf";
-  if (isAirSprintFlight(route)) return "airsprint";
-  if (isNorthCaribooAirFlight(route)) return "north-cariboo";
-  if (isPorterFlight(route)) return "porter";
-  if (isSunwestFlight(route)) return "sunwest";
-  if (isStarsFlight(route)) return "stars";
-  if (isKlmFlight(route)) return "klm";
-  if (isUsMilitaryFlight(route)) return "us-military";
-  if (isWestJetFlight(route)) return "westjet";
+  if (const BrandDefinition* brand = brandForRoute(route)) return brand->sprite->name;
   return "unknown";
 }
 

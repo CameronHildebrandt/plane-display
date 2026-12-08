@@ -80,7 +80,7 @@ wrangler secret put AIRLABS_API_KEY
 For a blank Waveshare ESP32-S3 board, connect just that board and run this from the repository root, choosing a firmware version from the admin catalog:
 
 ```sh
-python3 esp32-rgb-matrix-hello/tools/provision_board.py --version 0.16 --name "New Plane Display"
+python3 esp32-rgb-matrix-hello/tools/provision_board.py --version 0.18 --name "New Plane Display"
 ```
 
 Substitute the version you intend to install. The tool needs Python with `cryptography`, PlatformIO, Node 20 or later, and Wrangler access to the production D1 database. If boot files are missing it builds them first. It generates a unique credential, stores only its hash in D1, checks the release SHA-256, and flashes the credential and release image over USB. The default location is the YYZ airport reference point with a 50 km radius. The user can configure Wi-Fi using the display's QR code afterwards. It refuses to overwrite a board with existing settings. If interrupted, follow the printed `--resume` instruction for the same board; the private temporary recovery bundle contains the credential and is deleted after success.
