@@ -26,6 +26,7 @@ jobs:
           node-version: 22
       - run: npm ci
       - run: npm test
+      - run: python3 ../esp32-rgb-matrix-hello/tools/test_provision_board.py
 
   firmware-release:
     if: github.event_name == 'workflow_dispatch'

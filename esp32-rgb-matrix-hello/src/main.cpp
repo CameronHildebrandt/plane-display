@@ -4222,8 +4222,8 @@ void loadDisplayPreferences() {
     preferences.remove("ota-pending-id");
     preferences.remove("ota-pending-ver");
   }
-  if (strstr(LED_PLANE_BUILD_LABEL, "-t")) strlcpy(firmwareInstallSource, "usb", sizeof(firmwareInstallSource));
-  else if (preferences.getString("ota-running", "") == LED_PLANE_BUILD_LABEL) strlcpy(firmwareInstallSource, "ota", sizeof(firmwareInstallSource));
+  if (preferences.getString("ota-running", "") == LED_PLANE_BUILD_LABEL) strlcpy(firmwareInstallSource, "ota", sizeof(firmwareInstallSource));
+  else if (strstr(LED_PLANE_BUILD_LABEL, "-t") || preferences.getString("usb-running", "") == LED_PLANE_BUILD_LABEL) strlcpy(firmwareInstallSource, "usb", sizeof(firmwareInstallSource));
   const String savedDeviceKey = preferences.getString("device-key", "");
   if (savedDeviceKey.length()) {
     strlcpy(persistedDeviceKey, savedDeviceKey.c_str(), sizeof(persistedDeviceKey));

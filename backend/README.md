@@ -77,7 +77,15 @@ wrangler secret put AIRLABS_API_KEY
 
 ### Provision a real display
 
-After the migrations have been applied, generate a new device key and the matching hashed database record locally:
+For a blank Waveshare ESP32-S3 board, connect just that board and run this from the repository root, choosing a firmware version from the admin catalog:
+
+```sh
+python3 esp32-rgb-matrix-hello/tools/provision_board.py --version 0.16 --name "New Plane Display"
+```
+
+Substitute the version you intend to install. The tool needs Python with `cryptography`, PlatformIO, Node 20 or later, and Wrangler access to the production D1 database. If boot files are missing it builds them first. It generates a unique credential, stores only its hash in D1, checks the release SHA-256, and flashes the credential and release image over USB. The default location is the YYZ airport reference point with a 50 km radius. The user can configure Wi-Fi using the display's QR code afterwards. It refuses to overwrite a board with existing settings. If interrupted, follow the printed `--resume` instruction for the same board; the private temporary recovery bundle contains the credential and is deleted after success.
+
+For the browser simulator or manual setup, generate a device key and the matching hashed database record locally:
 
 ```sh
 node tools/provision-device.mjs --id kitchen-display --name "Kitchen display" --latitude 53.5461 --longitude -113.4938 --radius-km 50
@@ -98,12 +106,7 @@ secret (`ADMIN_SETUP_TOKEN`) in a fragment URL such as
 `https://your-worker.example/admin#the-secret`; after that, fleet access is
 passkey-only. The fragment is never sent to the server as part of a page URL.
 
-Each display has one firmware channel:
-
-- **Stable** currently receives the stable manifest already configured in the Worker.
-- **Preview** currently receives the preview manifest already configured in the Worker.
-- **Local** never receives a cloud OTA manifest. Use USB or a LAN upload while
-  iterating on this display; it cannot accidentally update another display.
+Displays only receive an OTA manifest when a build is explicitly selected for them. Use USB or a LAN upload while iterating on a display.
 
 The updated workflow creates GitHub release candidates named
 `firmware-MAJOR.MINOR` and registers them in D1 without deploying them. The
@@ -122,8 +125,7 @@ The server offers firmware only after explicit selection. The updated device
 firmware uses a separate deployment sequence to accept an older selected build;
 older firmware can only install a newer integer version and needs an initial
 upgrade before it can roll back. USB test builds report their `-tN` label.
-Install source is `unknown` when a release image was flashed by USB and the
-device cannot distinguish that from another copy of the same image.
+The fresh-board provisioner records that its release image was installed by USB. For other manually flashed release images, the source may be `unknown`.
 
 Create a GitHub environment named `production` and add these environment secrets there:
 
