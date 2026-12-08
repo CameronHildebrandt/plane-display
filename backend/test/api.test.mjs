@@ -193,6 +193,22 @@ test("older firmware remains selectable as the catalog grows, without changing o
   assert.equal((await store.getFirmwareTarget("other")).label, "0.25");
 });
 
+test("retired firmware is hidden and cannot be selected", async () => {
+  const { store } = await setup();
+  store.firmwareBuilds = [
+    { label: "0.16", version: 16, hidden: true },
+    { label: "0.18", version: 18, hidden: false },
+  ];
+  const token = "retired-firmware-session-123456789012345678901234567890";
+  await store.createAdminSession(await hash(token), "admin", Math.floor(Date.now() / 1000) + 60);
+  const headers = { Cookie: `plane_admin_session=${token}` };
+  const fleet = await (await handle(request("/admin/api/fleet", { headers }), store, {})).json();
+  assert.deepEqual(fleet.firmwareBuilds.map(build => build.label), ["0.18"]);
+  const response = await handle(request("/admin/api/firmware/deploy", { method: "POST", headers, body: JSON.stringify({ deviceId: "test", label: "0.16" }) }), store, {});
+  assert.equal(response.status, 404);
+  assert.equal(await store.getFirmwareTarget("test"), null);
+});
+
 test("fleet admin sign-in starts with a registered passkey and does not expose fleet data anonymously", async () => {
   const { store } = await setup();
   await store.addAdminPasskey({ credentialId: "credential-test", publicKey: "AQID", counter: 0, transports: [], createdAt: 1, lastUsedAt: null });
