@@ -97,7 +97,7 @@ Do not put the Worker on a paid usage plan unless you deliberately want paid ove
 
 ### GitHub Actions deployment (separate Cloudflare account)
 
-The repository includes `.github/workflows/deploy.yml`. In the updated workflow, pushes to `main` run backend tests only. A manually dispatched run creates a firmware candidate; it does not deploy the Worker, update a fleet manifest, or send firmware to displays. The workflow change takes effect only after it is merged to the default branch.
+The repository includes `.github/workflows/deploy.yml`. Each push to `main` runs the checks and, if they pass, builds and registers a firmware candidate. You can also manually run the workflow on `main` to retry as a new version. These builds do not deploy the Worker or send firmware to displays; selecting a version in the admin page is a separate, explicit action.
 
 ## Fleet administration and firmware channels
 
@@ -108,9 +108,9 @@ passkey-only. The fragment is never sent to the server as part of a page URL.
 
 Displays only receive an OTA manifest when a build is explicitly selected for them. Use USB or a LAN upload while iterating on a display.
 
-The updated workflow creates GitHub release candidates named
+The workflow creates GitHub release candidates named
 `firmware-MAJOR.MINOR` and registers them in D1 without deploying them. The
-admin page can explicitly select a candidate for one display or the fleet.
+admin page can explicitly select any retained candidate for one display or the fleet. Registering a new candidate leaves all existing selections unchanged. GitHub release assets and their catalog records must both be retained for an older candidate to remain deployable.
 `MINOR` is the
 workflow run number, which increases across runs and may have gaps. `MAJOR`
 defaults to 0 and changes only when the repository variable

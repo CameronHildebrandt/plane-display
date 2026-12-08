@@ -167,6 +167,32 @@ test("firmware is offered only when an admin explicitly selects a build", async 
   assert.equal(missing.status, 404);
 });
 
+test("older firmware remains selectable as the catalog grows, without changing other displays", async () => {
+  const { store, key } = await setup();
+  store.devices.set("other", { ...store.devices.get("test"), id: "other", name: "Other" });
+  store.firmwareBuilds = Array.from({ length: 30 }, (_, index) => {
+    const version = index + 1;
+    return { label: `0.${version}`, version, url: `https://github.com/CameronHildebrandt/plane-display/releases/download/firmware-0.${version}/firmware.bin`, sha256: "a".repeat(64) };
+  });
+  const token = "firmware-catalog-session-123456789012345678901234567890";
+  await store.createAdminSession(await hash(token), "admin", Math.floor(Date.now() / 1000) + 60);
+  const adminHeaders = { Cookie: `plane_admin_session=${token}` };
+  const select = (deviceId, label) => handle(request("/admin/api/firmware/deploy", { method: "POST", headers: adminHeaders, body: JSON.stringify({ deviceId, label }) }), store, {});
+  assert.equal((await select("test", "0.2")).status, 200);
+  assert.equal((await select("other", "0.25")).status, 200);
+  store.firmwareBuilds.push({ label: "0.31", version: 31, url: "https://github.com/CameronHildebrandt/plane-display/releases/download/firmware-0.31/firmware.bin", sha256: "b".repeat(64) });
+  const fleet = await (await handle(request("/admin/api/fleet", { headers: adminHeaders }), store, {})).json();
+  assert.equal(fleet.firmwareBuilds.length, 31);
+  assert.equal(fleet.firmwareBuilds.at(-1).label, "0.1");
+  assert.equal((await store.getFirmwareTarget("test")).label, "0.2");
+  assert.equal((await store.getFirmwareTarget("other")).label, "0.25");
+  const flight = await (await handle(request("/flightdata", { headers: { "X-Device-Key": key } }), store, liveSource)).json();
+  assert.equal(flight.firmware.label, "0.2");
+  assert.equal((await select("test", "0.1")).status, 200);
+  assert.equal((await store.getFirmwareTarget("test")).label, "0.1");
+  assert.equal((await store.getFirmwareTarget("other")).label, "0.25");
+});
+
 test("fleet admin sign-in starts with a registered passkey and does not expose fleet data anonymously", async () => {
   const { store } = await setup();
   await store.addAdminPasskey({ credentialId: "credential-test", publicKey: "AQID", counter: 0, transports: [], createdAt: 1, lastUsedAt: null });
