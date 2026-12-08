@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import struct
 import subprocess
@@ -219,7 +220,7 @@ def main():
         keep = False
     finally:
         if keep:
-            print("If interrupted, keep the private recovery bundle and resume with --resume %s" % directory, file=sys.stderr)
+            print("If interrupted, keep the private recovery bundle and resume with --resume %s" % shlex.quote(str(directory)), file=sys.stderr)
         else:
             shutil.rmtree(directory, ignore_errors=True)
 
