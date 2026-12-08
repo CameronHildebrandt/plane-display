@@ -12,6 +12,7 @@
 #include <Adafruit_SHTC3.h>
 #include <Adafruit_Sensor.h>
 #include <esp_system.h>
+#include <esp_heap_caps.h>
 #include <esp_wifi.h>
 #include <mbedtls/sha256.h>
 #include <time.h>
@@ -293,7 +294,9 @@ volatile uint32_t flightFetchAttempts = 0;
 volatile uint32_t flightFetchCompletions = 0;
 uint8_t consecutiveFlightFetchFailures = 0;
 size_t flightFetchLength = 0;
-char flightFetchResponse[kFlightResponseCapacity] = {};
+// Keep the scan buffer in internal RAM, but put the large HTTP response in
+// external RAM so TLS has enough contiguous internal memory to connect.
+char* flightFetchResponse = nullptr;
 // A deliberately visible diagnostic while we track down stale-card reports.
 // It records when the display last accepted a complete backend snapshot, not
 // when a request merely began.
@@ -3967,6 +3970,12 @@ void fetchFlightsTask(void*) {
       request.addHeader("X-Device-Key", activeDeviceKey());
       addDisplayDiagnostics(request);
       status = request.GET();
+      if (status < 0) {
+        char tlsError[128] = {};
+        const int tlsCode = secureClient.lastError(tlsError, sizeof(tlsError));
+        Serial.printf("Flight transport error: HTTP %d, TLS %d (%s), free heap %u, largest block %u\n",
+                      status, tlsCode, tlsError, ESP.getFreeHeap(), ESP.getMaxAllocHeap());
+      }
       if (status == HTTP_CODE_OK) {
         const String response = request.getString();
         if (response.length() >= kFlightResponseCapacity) {
@@ -3991,7 +4000,7 @@ void fetchFlightsTask(void*) {
 }
 
 bool fetchAndDrawFirstFlight() {
-  if (!matterDisplayEnabled || strlen(LED_PLANE_BACKEND_URL) == 0 || strlen(activeDeviceKey()) == 0 ||
+  if (!flightFetchResponse || !matterDisplayEnabled || strlen(LED_PLANE_BACKEND_URL) == 0 || strlen(activeDeviceKey()) == 0 ||
       !networkIsAvailable() || flightFetchInProgress || flightFetchFinished) {
     return false;
   }
@@ -4388,7 +4397,24 @@ void saveWifiCredentials() {
 void synchronizeClock() {
   // TLS rejects even a valid certificate when the ESP32 still believes it is
   // 1970. Set UTC from public NTP before contacting the HTTPS Worker.
-  configTime(0, 0, "time.cloudflare.com", "pool.ntp.org");
+  // Resolve names synchronously first. The bundled lwIP SNTP DNS callback can
+  // otherwise re-enter DNS without the TCP/IP core lock and reset the board.
+  // SNTP retains these pointers, so the address strings must outlive setup.
+  static char primaryServer[16];
+  static char secondaryServer[16];
+  if (!primaryServer[0]) {
+    IPAddress primaryAddress;
+    IPAddress secondaryAddress;
+    const bool havePrimary = WiFi.hostByName("time.cloudflare.com", primaryAddress) == 1;
+    const bool haveSecondary = WiFi.hostByName("pool.ntp.org", secondaryAddress) == 1;
+    if (!havePrimary && !haveSecondary) {
+      Serial.println("Network time servers could not be resolved.");
+      return;
+    }
+    strlcpy(primaryServer, (havePrimary ? primaryAddress : secondaryAddress).toString().c_str(), sizeof(primaryServer));
+    if (havePrimary && haveSecondary) strlcpy(secondaryServer, secondaryAddress.toString().c_str(), sizeof(secondaryServer));
+  }
+  configTime(0, 0, primaryServer, secondaryServer[0] ? secondaryServer : nullptr);
   time_t now = 0;
   const unsigned long deadline = millis() + 15000;
   while (now < 1700000000 && millis() < deadline) {
@@ -4572,6 +4598,8 @@ void monitorWifiConnectivity() {
 void setup() {
   Serial.begin(115200);
   Serial.printf("Boot reset reason: %d\n", static_cast<int>(esp_reset_reason()));
+  flightFetchResponse = static_cast<char*>(heap_caps_calloc(kFlightResponseCapacity, 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+  if (!flightFetchResponse) Serial.println("Flight response buffer unavailable in PSRAM.");
   pinMode(kBootButtonPin, INPUT_PULLUP);
   loadDisplayPreferences();
 
