@@ -1,0 +1,33 @@
+{
+  "$schema": "https://identi.fly/schemas/aircraft-type-sprites-v1.json",
+  "description": "Exact ICAO aircraft type designator to 33px display sprite mapping. Unknown codes deliberately render the globe.",
+  "single_engine_private": ["SF50"],
+  "single_engine_prop": [
+    "A36", "BE33", "BE35", "BE36", "C120", "C140", "C150", "C152", "C162", "C170", "C172", "C175", "C177", "C180", "C182", "C185", "C188", "C195", "C205", "C206", "C207", "C208", "C210", "C400", "DA20", "DA40", "DV20", "M20P", "M20T", "P28A", "P28S", "P32R", "P46T", "PC12", "RV6", "RV7", "RV8", "SR20", "SR22", "TBM7", "TBM8", "TBM9", "V35"
+  ],
+  "twin_engine_private": [
+    "C25A", "C25B", "C25C", "C25M", "C500", "C501", "C510", "C525", "C550", "C551", "C560", "C56X", "C650", "C680", "C68A", "C700", "C750", "C77R", "CL30", "CL35", "CL60", "CL64", "E35L", "E50P", "E545", "E550", "E55P", "EA50", "EA55", "FA10", "FA20", "FA50", "FA7X", "FA8X", "FA900", "GL5T", "GL7T", "GLF4", "GLF5", "GLF6", "H25A", "H25B", "H25C", "HA42", "HDJT", "LJ24", "LJ25", "LJ31", "LJ35", "LJ40", "LJ45", "LJ55", "LJ60", "LJ70", "LJ75"
+  ],
+  "twin_engine_prop": [
+    "AT43", "AT45", "AT46", "AT72", "AT73", "AT75", "AT76", "B190", "B200", "B300", "B350", "BE20", "BE30", "BN2P", "C310", "C320", "C335", "C337", "C340", "C401", "C402", "C404", "C406", "C414", "C421", "C425", "C441", "C99", "C212", "DHC6", "DH8A", "DH8B", "DH8C", "DH8D", "E120", "F27", "F50", "L410", "PA31", "PA34", "PA42", "PA44", "P180", "SF34", "SW3", "SW4"
+  ],
+  "four_engine_prop": ["A400", "AN12", "AN22", "C130", "DHC7", "L188", "P3"],
+  "twin_engine_jet": [
+    "A19N", "A20N", "A21N", "A318", "A319", "A320", "A321", "A332", "A333", "A339", "A350", "A35K", "A359", "B37M", "B38M", "B39M", "B731", "B732", "B733", "B734", "B735", "B736", "B737", "B738", "B739", "B73C", "B73F", "B752", "B753", "B762", "B763", "B764", "B772", "B77L", "B77W", "B781", "B788", "B789", "BCS1", "BCS3",
+    "732", "733", "734", "735", "736", "737", "738", "739", "736W", "737W", "738W", "739W", "732M", "733M", "734M", "735M", "736M", "737M", "738M", "739M"
+  ],
+  "twin_engine_jet_rear_mounted": [
+    "ARJ21", "B712", "B721", "B722", "B723", "B727", "CRJ1", "CRJ2", "CRJ7", "CRJ9", "CRJX", "DC10", "DC9", "E135", "E145", "E170", "E175", "E190", "E195", "F100", "F70", "L101", "MD11", "MD80", "MD81", "MD82", "MD83", "MD87", "MD88", "MD90", "SU95"
+  ],
+  "quad_engine_jet": ["A124", "A225", "A342", "A343", "A345", "A346", "A388", "B741", "B742", "B743", "B744", "B748", "B74C", "B74F", "C17", "C5A", "C5B", "C5M", "IL76", "IL96"],
+  "single_rotor_helicopter": [
+    "A109", "A119", "A139", "A169", "A189", "AS50", "AS55", "AS65", "AW09", "AW10", "AW11", "AW13", "AW16", "AW17", "AW18", "B06", "B105", "B206", "B212", "B222", "B407", "B412", "B429", "BK11", "BK17", "EC20", "EC25", "EC30", "EC35", "EC45", "H125", "H130", "H135", "H145", "H155", "H160", "H175", "R22", "R44", "R66", "S58", "S61", "S76", "S92"
+  ],
+  "dual_rotor_helicopter": ["CH46", "CH47", "V107"],
+  "stratofortress": ["B52", "B52H"],
+  "osprey": ["CV22", "MV22", "V22"],
+  "glider": ["ASK13", "ASK21", "ASW20", "ASW24", "ASW27", "ASW28", "ASW29", "DG10", "DG30", "DG50", "DG60", "DG80", "G103", "G109", "LS4", "LS6", "LS8", "SZD50"],
+  "b2_dorito": ["B2"],
+  "fighter_jet": ["A10", "AV8B", "CF18", "F4", "F5", "F14", "F15", "F16", "F18", "F22", "F35", "F117", "M200", "M346", "MIG15", "MIG21", "MIG29", "MIG31", "RFAL", "SU22", "SU24", "SU25", "SU27", "SU30", "SU33", "SU34", "T38", "T45", "TYPN"],
+  "balloon": ["BALL"]
+}

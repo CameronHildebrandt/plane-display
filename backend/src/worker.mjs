@@ -6,12 +6,23 @@ const SESSION_TTL_SECONDS = 90 * 24 * 60 * 60;
 const ADMIN_SESSION_TTL_SECONDS = 30 * 24 * 60 * 60;
 const WEBAUTHN_CHALLENGE_TTL_SECONDS = 5 * 60;
 const SNAPSHOT_TTL_SECONDS = 120;
+// A provider outage should not make a departed aircraft live forever.  The
+// display can gracefully finish its current card when it receives an empty
+// successful refresh, so retain a last-known snapshot only briefly.
+const MAX_STALE_SNAPSHOT_SECONDS = 5 * 60;
+// ADSB.lol can retain an aircraft in a point response after its last received
+// position. Its `seen_pos` field is the age of that position; never turn an
+// hours-old location into a fresh display snapshot.
+const MAX_LIVE_POSITION_AGE_SECONDS = 90;
 // The ESP32 abandons a slow refresh after twelve seconds. Leave it a generous
 // margin for TLS and JSON parsing: live positions must win over optional
 // branding/route enrichment whenever an upstream provider is sluggish.
-const PROVIDER_TIMEOUT_MS = 4000;
+// ADSB.lol's point endpoint is usually quick, but can occasionally take more
+// than four seconds from a Worker POP. The display itself allows a 12-second
+// refresh, so leave enough time for a real response before falling back.
+const PROVIDER_TIMEOUT_MS = 9000;
 const OPTIONAL_ENRICHMENT_BUDGET_MS = 4500;
-const LIVE_REFRESH_BUDGET_MS = 7000;
+const LIVE_REFRESH_BUDGET_MS = 11000;
 const FLIGHT_STATUS_TTL_SECONDS = 10 * 60;
 const AIRLABS_MONTHLY_REQUEST_CAP = 900;
 const AIRLABS_ROUTE_CACHE_TTL_SECONDS = 7 * 24 * 60 * 60;
@@ -20,6 +31,7 @@ const AIRLABS_ROUTE_CACHE_TTL_SECONDS = 7 * 24 * 60 * 60;
 const AIRLABS_ROUTE_MONTHLY_REQUEST_CAP = 1000;
 const memoryLimits = new Map();
 let openSkyToken = null;
+const solarCache = new Map();
 // Corrections for confirmed bad/stale records returned by the free reference source.
 // Check these before its 30-day cache so a previously cached bad record cannot win.
 const AIRLINE_OVERRIDES = Object.freeze({
@@ -35,6 +47,7 @@ export async function handle(request, store, env = {}) {
   if (path === "/flightdata" && request.method === "GET") return flightData(request, store, env);
   if (path === "/api/device/pairing" && request.method === "POST") return createPairing(request, store, url);
   if (path === "/api/device/config" && request.method === "GET") return deviceConfig(request, store);
+  if (path === "/api/device/provider-health" && request.method === "GET") return providerHealth(request, store, env);
   if (path === "/api/device/rotate" && request.method === "POST") return rotateDeviceKey(request, store);
   if (path === "/admin/api/setup/options" && request.method === "POST") return adminRegistrationOptions(request, store, env, url);
   if (path === "/admin/api/setup/verify" && request.method === "POST") return adminRegistrationVerify(request, store, env, url);
@@ -42,6 +55,8 @@ export async function handle(request, store, env = {}) {
   if (path === "/admin/api/login/verify" && request.method === "POST") return adminLoginVerify(request, store, url);
   if (path === "/admin/api/logout" && request.method === "POST") return adminLogout(request, store);
   if (path === "/admin/api/fleet" && request.method === "GET") return adminFleet(request, store);
+  if (path === "/admin/api/firmware/deploy" && request.method === "POST") return adminDeployFirmware(request, store);
+  if (path === "/admin/api/diagnostics" && request.method === "GET") return adminDiagnostics(request, store, env, url);
   if (path.startsWith("/admin/api/displays/") && request.method === "PUT") return adminSaveDisplay(request, store, path.slice("/admin/api/displays/".length));
   if (path === "/admin/api/special-flights" && request.method === "GET") return adminTrackedFlights(request, store);
   if (path === "/admin/api/special-flights" && request.method === "POST") return adminAddTrackedFlight(request, store, env);
@@ -70,13 +85,75 @@ export async function handle(request, store, env = {}) {
 async function flightData(request, store, env) {
   const device = await authenticateDevice(request, store);
   if (!device) return json({ error: "Device authentication required" }, 401);
-  const reportedFirmwareVersion = Number(request.headers.get("X-Firmware-Version"));
-  if (Number.isSafeInteger(reportedFirmwareVersion) && reportedFirmwareVersion >= 0) {
-    await store.noteDeviceCheckin(device.id, reportedFirmwareVersion, unix());
-    device.lastFirmwareVersion = reportedFirmwareVersion;
-  }
+  await recordDeviceDiagnostics(request, store, device);
   if (!take(`flight:${device.id}`, 70, 60)) return json({ error: "Slow down" }, 429);
-  return flightPayload(device, store, env);
+  const [response, night, target] = await Promise.all([flightPayload(device, store, env), solarNight(device, env), store.getFirmwareTarget(device.id)]);
+  const body = await response.json();
+  // Never offer a legacy automatic channel manifest. A target exists only
+  // after an admin explicitly selects a build for this device.
+  const validTarget = target && Number.isSafeInteger(target.version) && target.version > 0 &&
+    Number.isSafeInteger(target.deploymentId) && target.deploymentId > 0 &&
+    /^\d{1,9}\.\d{1,10}$/.test(target.label) &&
+    target.url === `https://github.com/CameronHildebrandt/plane-display/releases/download/firmware-${target.label}/firmware.bin` &&
+    /^[a-f0-9]{64}$/.test(target.sha256);
+  body.firmware = validTarget ? { version: target.version, label: target.label, url: target.url, sha256: target.sha256, deploymentId: target.deploymentId } : null;
+  body.firmwareVersion = validTarget ? target.version : 0;
+  if (night !== null) body.night = night;
+  return json(body, response.status, Object.fromEntries(response.headers));
+}
+
+async function recordDeviceDiagnostics(request, store, device) {
+  const versionHeader = request.headers.get("X-Firmware-Version");
+  const version = versionHeader !== null && /^\d{1,10}$/.test(versionHeader) ? Number(versionHeader) : null;
+  const raw = request.headers.get("X-Display-Diagnostics");
+  let supplied;
+  if (raw && raw.length <= 1024) {
+    try { supplied = JSON.parse(raw); } catch { supplied = null; }
+  }
+  const diagnostics = {};
+  if (typeof supplied?.buildLabel === "string" && /^\d{1,9}\.\d{1,10}(?:-t\d{1,10})?$/.test(supplied.buildLabel)) diagnostics.buildLabel = supplied.buildLabel;
+  if (["usb", "ota", "unknown"].includes(supplied?.firmwareSource)) diagnostics.firmwareSource = supplied.firmwareSource;
+  for (const field of ["isWifiSetup", "isWifiConnected", "isMatterEnabled", "isMatterSetup", "isMatterConnected", "displayOn", "showingNoPlanes", "night", "dataStale"]) {
+    if (typeof supplied?.[field] === "boolean") diagnostics[field] = supplied[field];
+  }
+  for (const [field, min, max] of [["appliedDeploymentId", 0, 4294967295], ["uptimeSeconds", 0, 4294967295], ["flightCount", 0, 20], ["dataAgeSeconds", 0, 4294967295], ["secondsSinceRefresh", 0, 4294967295], ["freeHeapBytes", 0, 16777216], ["freePsramBytes", 0, 67108864], ["wifiSignalDbm", -127, 0], ["consecutiveFailures", 0, 255], ["lastFlightHttpStatus", -1000, 599]]) {
+    if (Number.isSafeInteger(supplied?.[field]) && supplied[field] >= min && supplied[field] <= max) diagnostics[field] = supplied[field];
+  }
+  const now = unix();
+  try {
+    if (version !== null) await store.noteDeviceCheckin(device.id, version, now);
+    if (Object.keys(diagnostics).length) await store.putDeviceDiagnostics(device.id, diagnostics, now);
+  } catch (error) { console.log("Device diagnostics write failed", error instanceof Error ? error.message : String(error)); }
+}
+
+async function solarNight(device, env) {
+  const key = `${device.latitude},${device.longitude}`;
+  const now = Date.now();
+  let entry = solarCache.get(key);
+  const parts = entry?.tzid ? new Intl.DateTimeFormat("en-US", { timeZone: entry.tzid, year: "numeric", month: "2-digit", day: "2-digit" }).formatToParts(new Date(now)) : [];
+  const fields = Object.fromEntries(parts.map(part => [part.type, part.value]));
+  const localDate = entry?.tzid ? `${fields.year}-${fields.month}-${fields.day}` : null;
+  if (!entry || entry.date !== localDate || now - entry.fetchedAt > 6 * 3600 * 1000) {
+    try {
+      const query = new URLSearchParams({ lat: String(device.latitude), lng: String(device.longitude), time_format: "unix" });
+      const response = await fetchProvider(env.fetch || fetch, `https://api.sunrise-sunset.org/v2?${query}`, {}, 2000);
+      if (!response.ok) throw new Error(`solar provider returned ${response.status}`);
+      const data = await response.json();
+      if (typeof data.date !== "string" || typeof data.tzid !== "string") throw new Error("invalid solar data");
+      entry = { date: data.date, tzid: data.tzid, sunrise: data.sunrise, sunset: data.sunset, status: data.sun_status, fetchedAt: now };
+      solarCache.set(key, entry);
+    } catch (error) {
+      console.log("Solar lookup failed", error instanceof Error ? error.name : "error");
+    }
+  }
+  if (!entry) return null;
+  if (entry.status === "polar_night") return true;
+  if (entry.status === "polar_day" || entry.status === "midnight_sun") return false;
+  const current = Math.floor(now / 1000);
+  if (Number.isFinite(entry.sunrise) && Number.isFinite(entry.sunset)) return current < entry.sunrise || current >= entry.sunset;
+  if (Number.isFinite(entry.sunrise)) return current < entry.sunrise;
+  if (Number.isFinite(entry.sunset)) return current >= entry.sunset;
+  return null;
 }
 
 async function settingsFlights(request, store, env, url) {
@@ -119,7 +196,7 @@ async function flightPayload(device, store, env) {
   }
   const cached = await store.getSnapshot(device.id);
   if (cached && cached.fetchedAt + SNAPSHOT_TTL_SECONDS > now) {
-    return json({ ...cached.payload, displayName: device.name, firmwareVersion, firmware }, 200, { "Cache-Control": "private, max-age=60", "X-Data-Age-Seconds": String(now - cached.fetchedAt) });
+    return json({ ...cached.payload, displayName: device.name, firmwareVersion, firmware, dataAgeSeconds: now - cached.fetchedAt }, 200, { "Cache-Control": "private, max-age=60", "X-Data-Age-Seconds": String(now - cached.fetchedAt) });
   }
   try {
     const live = await valueWithin(liveFlights(device, store, env), null, LIVE_REFRESH_BUDGET_MS, "live flight refresh");
@@ -130,12 +207,15 @@ async function flightPayload(device, store, env) {
     return json(payload, 200, { "Cache-Control": "private, max-age=60", "X-Data-Age-Seconds": "0" });
   } catch (error) {
     // A stale snapshot is much more useful to a display than an error during a provider hiccup.
-    if (cached) {
+    if (cached && now - cached.fetchedAt <= MAX_STALE_SNAPSHOT_SECONDS) {
       const payload = { ...cached.payload, displayName: device.name, firmwareVersion, firmware, dataAgeSeconds: now - cached.fetchedAt, stale: true };
       return json(payload, 200, { "Cache-Control": "no-store", "X-Data-Age-Seconds": String(now - cached.fetchedAt), "Warning": "110 - Response is stale" });
     }
     console.log("OpenSky request failed", error instanceof Error ? error.message : String(error));
-    return json({ error: "Live flight data is temporarily unavailable. Try again shortly." }, 503, { "Cache-Control": "no-store" });
+    // Deliberately return an empty, successful refresh after the grace period.
+    // Firmware treats a 5xx as "keep the old card", while this lets it finish
+    // the current scene and remove flights that are no longer verifiably live.
+    return json({ displayName: device.name, generatedAt: new Date().toISOString(), dataAgeSeconds: cached ? now - cached.fetchedAt : 0, source: "unavailable", firmwareVersion, firmware, stale: Boolean(cached), flights: [] }, 200, { "Cache-Control": "no-store", "X-Data-Age-Seconds": String(cached ? now - cached.fetchedAt : 0) });
   }
 }
 
@@ -202,9 +282,56 @@ async function requestRotation(request, store) {
 async function deviceConfig(request, store) {
   const device = await authenticateDevice(request, store);
   if (!device) return json({ error: "Device authentication required" }, 401);
+  await recordDeviceDiagnostics(request, store, device);
   // Settings edits must be visible as soon as a display exits its QR screen.
   // Do not allow an intermediary cache to replay an old name or location.
   return json({ name: device.name, latitude: device.latitude, longitude: device.longitude, radiusKm: device.radiusKm, includeGrounded: Boolean(device.includeGrounded), hideIncompleteData: Boolean(device.hideIncompleteData), debugPack: selectedDebugPack(device.debugMode)?.id || null, rotateKey: Boolean(device.rotationRequested) }, 200, { "Cache-Control": "no-store" });
+}
+
+// This endpoint is deliberately device-authenticated: it exposes only the
+// live providers' status and rate-limit metadata, never their credentials,
+// while letting us diagnose quota failures from the same Cloudflare egress
+// network the normal display refresh actually uses.
+async function providerHealth(request, store, env) {
+  const device = await authenticateDevice(request, store);
+  if (!device) return json({ error: "Device authentication required" }, 401);
+  return json({ generatedAt: new Date().toISOString(), providers: await probeProviders(device, env) }, 200,
+    { "Cache-Control": "no-store" });
+}
+
+async function probeProviders(device, env) {
+  const fetcher = env.fetch || fetch;
+  const radiusNm = Math.min(250, device.radiusKm / 1.852);
+  const latitudeDelta = device.radiusKm / 111.32;
+  const longitudeDelta = device.radiusKm / (111.32 * Math.max(.1, Math.cos(device.latitude * Math.PI / 180)));
+  const params = new URLSearchParams({ lamin: String(device.latitude - latitudeDelta), lamax: String(device.latitude + latitudeDelta), lomin: String(device.longitude - longitudeDelta), lomax: String(device.longitude + longitudeDelta) });
+
+  const probe = async (name, run) => {
+    const started = Date.now();
+    try {
+      const response = await run();
+      const rateLimitRemaining = response.headers.get("X-Rate-Limit-Remaining") || response.headers.get("X-RateLimit-Remaining");
+      const rateLimit = response.headers.get("X-Rate-Limit-Limit") || response.headers.get("X-RateLimit-Limit");
+      const retryAfter = response.headers.get("X-Rate-Limit-Retry-After-Seconds") || response.headers.get("Retry-After");
+      // The diagnostic needs only headers; releasing the body keeps this
+      // single-purpose probe cheap even around a busy airspace.
+      await response.body?.cancel();
+      return { provider: name, ok: response.ok, status: response.status,
+        latencyMs: Date.now() - started, rateLimitRemaining, rateLimit, retryAfter };
+    } catch (error) {
+      return { provider: name, ok: false, status: null, latencyMs: Date.now() - started,
+        error: error instanceof Error ? error.name : "request failed" };
+    }
+  };
+
+  const adsb = probe("adsb.lol", () => fetchAdsbLol(env,
+    `/v2/point/${device.latitude}/${device.longitude}/${radiusNm}`));
+  const openSky = probe("opensky", async () => {
+    const token = await getOpenSkyToken(env, fetcher);
+    return fetchProvider(fetcher, `https://opensky-network.org/api/states/all?${params}`,
+      { headers: { Authorization: `Bearer ${token}` } });
+  });
+  return Promise.all([adsb, openSky]);
 }
 
 // A display owner can add a passkey only from an already-paired configuration
@@ -348,8 +475,52 @@ async function adminLogout(request, store) {
 }
 async function adminFleet(request, store) {
   if (!await requireAdmin(request, store)) return json({ error: "Passkey authentication required." }, 401);
-  const [devices, trackedFlights] = await Promise.all([store.listDevices(), store.getTrackedFlights(null)]);
-  return json({ devices: devices.map(publicFleetDevice), specialFlights: trackedFlights.map(publicTrackedFlight) }, 200, { "Cache-Control": "no-store" });
+  const [devices, trackedFlights, diagnostics, builds] = await Promise.all([store.listDevices(), store.getTrackedFlights(null), store.listDeviceDiagnostics(), store.listFirmwareBuilds()]);
+  const targets = await Promise.all(devices.map(device => store.getFirmwareTarget(device.id)));
+  return json({ devices: devices.map((device, i) => ({ ...publicFleetDevice(device), diagnostics: diagnostics[device.id] || null, firmwareTarget: targets[i] })), firmwareBuilds: builds, specialFlights: trackedFlights.map(publicTrackedFlight) }, 200, { "Cache-Control": "no-store" });
+}
+async function adminDeployFirmware(request, store) {
+  if (!await requireAdmin(request, store)) return json({ error: "Passkey authentication required." }, 401);
+  let body;
+  try { body = await request.json(); } catch { return json({ error: "Expected JSON" }, 400); }
+  if (typeof body.label !== "string" || !/^\d{1,9}\.\d{1,10}$/.test(body.label)) return json({ error: "Choose a valid firmware build." }, 422);
+  const build = (await store.listFirmwareBuilds()).find(item => item.label === body.label);
+  if (!build) return json({ error: "Firmware build not found." }, 404);
+  const devices = await store.listDevices();
+  const ids = body.all === true ? devices.map(device => device.id) : [body.deviceId];
+  if (!ids.length || ids.some(id => !devices.some(device => device.id === id))) return json({ error: "Display not found." }, 404);
+  await store.deployFirmware(ids, build.label, unix());
+  return json({ ok: true, count: ids.length });
+}
+async function adminDiagnostics(request, store, env, url) {
+  if (!await requireAdmin(request, store)) return json({ error: "Passkey authentication required." }, 401);
+  const devices = await store.listDevices();
+  const month = isoDate().slice(0, 7);
+  const [snapshots, usage, providers, history] = await Promise.all([
+    Promise.all(devices.map(async device => {
+      const snapshot = await store.getSnapshot(device.id);
+      return { id: device.id, name: device.name, lastSeenAt: device.lastSeenAt,
+        snapshot: snapshot ? { fetchedAt: snapshot.fetchedAt, source: snapshot.payload.source,
+          flightCount: Array.isArray(snapshot.payload.flights) ? snapshot.payload.flights.length : null,
+          flights: Array.isArray(snapshot.payload.flights) ? snapshot.payload.flights.map(flight => ({
+            identifier: flight.flightNumber || flight.registration || flight.icao24 || "Unknown",
+            origin: flight.origin || "???", destination: flight.destination || "???"
+          })) : [] } : null };
+    })),
+    store.getProviderUsage(month),
+    url.searchParams.get("probe") === "1" && devices.length ? probeProviders(devices[0], env) : null,
+    store.getProviderHealth(unix() - 24 * 60 * 60),
+  ]);
+  return json({ generatedAt: new Date().toISOString(), devices: snapshots, providers, history,
+    providerProbeDisplay: providers ? devices[0].name : null,
+    internalUsage: { month, counters: [
+      { provider: "AirLabs flight status", used: usage.airlabs || 0, limit: AIRLABS_MONTHLY_REQUEST_CAP },
+      { provider: "AirLabs routes", used: usage.airlabs_routes || 0, limit: AIRLABS_ROUTE_MONTHLY_REQUEST_CAP },
+    ] }, snapshotTtlSeconds: SNAPSHOT_TTL_SECONDS, maxStaleSeconds: MAX_STALE_SNAPSHOT_SECONDS,
+    adsbKeyConfigured: Boolean(env.ADSBLOL_API_KEY?.trim()),
+    adsbKeyUsed: Boolean(env.ADSBLOL_API_KEY?.trim()),
+    openSkyCredentialsConfigured: Boolean(env.OPEN_SKY_CLIENT_ID && env.OPEN_SKY_CLIENT_SECRET) }, 200,
+    { "Cache-Control": "no-store" });
 }
 async function adminSaveDisplay(request, store, id) {
   if (!await requireAdmin(request, store)) return json({ error: "Passkey authentication required." }, 401);
@@ -405,17 +576,57 @@ async function authenticateSession(request, store) {
   return isToken(token) ? store.findDeviceBySessionHash(await hash(token), unix()) : null;
 }
 async function liveFlights(device, store, env) {
+  // Do not make the fallback fully sequential. ADSB.lol is normally the
+  // preferred live-position source, but a nine-second ADSB timeout followed
+  // by an OpenSky request cannot fit inside the display's eleven-second
+  // deadline. Give ADSB.lol a short head start, then launch OpenSky if it is
+  // slow (or immediately if it fails). This preserves the normal source while
+  // guaranteeing the fallback still has useful time to answer.
+  const trackedPromise = valueWithin(activeTrackedFlights(device, store, env), [], 3000, "special-flight lookup");
+  let startOpenSky;
+  const openSkyStart = new Promise(resolve => { startOpenSky = resolve; });
+  let openSkyLaunched = false;
+  const launchOpenSky = () => {
+    if (openSkyLaunched) return;
+    openSkyLaunched = true;
+    startOpenSky();
+  };
+  const adsbProvider = recordProviderOutcome(store, "adsb.lol", adsbLolFlights(device, store, env))
+    .then(flights => ({ source: "adsb.lol", flights }));
+  // Attach this handler separately so an immediate ADSB failure starts the
+  // backup without waiting for the head-start timer.
+  adsbProvider.catch(() => launchOpenSky());
+  const fallbackTimer = setTimeout(launchOpenSky, 4500);
+  const openSkyProvider = openSkyStart
+    .then(() => recordProviderOutcome(store, "opensky", openSkyFlights(device, store, env)))
+    .then(flights => ({ source: "opensky", flights }));
+  let nearby;
   try {
-    const [nearby, tracked] = await Promise.all([
-      adsbLolFlights(device, store, env),
-      valueWithin(activeTrackedFlights(device, store, env), [], 3000, "special-flight lookup")
-    ]);
-    return { source: "adsb.lol", flights: sortFlightsForDisplay(filterIncompleteFlights(device, mergeTrackedFlights(nearby, tracked))).slice(0, 20) };
+    nearby = await Promise.any([adsbProvider, openSkyProvider]);
+  } catch (error) {
+    console.log("Both live flight providers failed", error instanceof Error ? error.message : String(error));
+    throw error;
+  } finally {
+    clearTimeout(fallbackTimer);
   }
-  catch (adsbError) {
-    console.log("ADSB.lol request failed; trying OpenSky", adsbError instanceof Error ? adsbError.message : String(adsbError));
-    const [nearby, tracked] = await Promise.all([openSkyFlights(device, store, env), activeTrackedFlights(device, store, env)]);
-    return { source: "opensky", flights: sortFlightsForDisplay(filterIncompleteFlights(device, mergeTrackedFlights(nearby, tracked))).slice(0, 20) };
+  const tracked = await trackedPromise;
+  return {
+    source: nearby.source,
+    flights: sortFlightsForDisplay(filterIncompleteFlights(device, mergeTrackedFlights(nearby.flights, tracked))).slice(0, 20)
+  };
+}
+
+async function recordProviderOutcome(store, provider, promise) {
+  let outcome = "success";
+  try { return await promise; }
+  catch (error) {
+    const message = String(error?.message || "");
+    outcome = /\b429\b/.test(message) ? "rate_limited" :
+      (error?.name === "AbortError" || /timeout|timed out|abort/i.test(message)) ? "timeout" : "error";
+    throw error;
+  } finally {
+    try { await store.recordProviderHealth(provider, outcome, unix()); }
+    catch (error) { console.log("Provider diagnostics write failed", error?.message || String(error)); }
   }
 }
 
@@ -427,6 +638,17 @@ async function fetchProvider(fetcher, input, init = {}, timeoutMs = PROVIDER_TIM
   } finally {
     clearTimeout(timer);
   }
+}
+
+function fetchAdsbLol(env, path, init = {}) {
+  const key = env.ADSBLOL_API_KEY?.trim();
+  const options = key ? {
+    ...init,
+    headers: { ...init.headers, "x-api-key": key },
+    // Prevent forwarding the secret to a different host on redirect.
+    redirect: "error",
+  } : init;
+  return fetchProvider(env.fetch || fetch, `https://api.adsb.lol${path}`, options);
 }
 
 async function valueWithin(value, fallback, timeoutMs, label) {
@@ -470,7 +692,7 @@ async function activeTrackedFlights(device, store, env) {
   const results = await Promise.all(tracked.map(async entry => {
     try {
       const lookupKind = entry.identifierType === "tailNumber" ? "reg" : "callsign";
-      const response = await fetchProvider(fetcher, `https://api.adsb.lol/v2/${lookupKind}/${encodeURIComponent(entry.identifier)}`);
+      const response = await fetchAdsbLol(env, `/v2/${lookupKind}/${encodeURIComponent(entry.identifier)}`);
       if (!response.ok) throw new Error(`ADSB.lol ${lookupKind} lookup returned ${response.status}`);
       const body = await response.json();
       const aircraft = Array.isArray(body.ac) ? body.ac : [];
@@ -482,7 +704,7 @@ async function activeTrackedFlights(device, store, env) {
     }
   }));
   const flights = results.flat();
-  const routed = applyRoutes(flights, await adsbLolRoutes(flights.map(flight => ({ flight: flight.flightNumber, lat: flight.latitude, lon: flight.longitude })), fetcher));
+  const routed = applyRoutes(flights, await adsbLolRoutes(flights.map(flight => ({ flight: flight.flightNumber, lat: flight.latitude, lon: flight.longitude })), env));
   // Tracked flights already receive a richer AirLabs status lookup below; use
   // that result rather than issuing a second route query for the same plane.
   return enrichAirlineNames(await enrichAircraftDetails(preferFlightStatusRoutes(routed), store, fetcher), store, fetcher);
@@ -683,21 +905,27 @@ function sortFlightsForDisplay(flights) {
 async function adsbLolFlights(device, store, env) {
   const fetcher = env.fetch || fetch;
   const radiusNm = Math.min(250, device.radiusKm / 1.852);
-  const response = await fetchProvider(fetcher, `https://api.adsb.lol/v2/point/${device.latitude}/${device.longitude}/${radiusNm}`);
+  const response = await fetchAdsbLol(env, `/v2/point/${device.latitude}/${device.longitude}/${radiusNm}`);
   if (!response.ok) throw new Error(`ADSB.lol returned ${response.status}`);
   const data = await response.json();
   const rawAircraft = Array.isArray(data.ac) ? data.ac : [];
   const flights = rawAircraft
-    .filter(a => a.lat !== undefined && a.lon !== undefined && (device.includeGrounded || a.alt_baro !== "ground"))
+    .filter(a => a.lat !== undefined && a.lon !== undefined &&
+      (device.includeGrounded || a.alt_baro !== "ground") &&
+      (!Number.isFinite(Number(a.seen_pos)) || Number(a.seen_pos) <= MAX_LIVE_POSITION_AGE_SECONDS))
     .map(a => normalizeAdsbLolState(a, device))
     .filter(Boolean)
     .sort((a, b) => a.distanceKm - b.distanceKm)
     .slice(0, 20);
   const enriched = (async () => {
-    const routed = applyRoutes(flights, await adsbLolRoutes(rawAircraft, fetcher));
+    const routed = applyRoutes(flights, await adsbLolRoutes(rawAircraft, env));
     return enrichAirlineNames(await enrichAircraftDetails(await enrichAirLabsRoutes(routed, store, env, fetcher), store, fetcher), store, fetcher);
   })();
-  return valueWithin(enriched, flights, OPTIONAL_ENRICHMENT_BUDGET_MS, "flight enrichment");
+  // Position availability is more important than labels. The display can
+  // gracefully show an aircraft with unknown route/company data, but it cannot
+  // recover from an empty provider response caused by optional ADSBDB,
+  // routeset, or AirLabs calls. Give enrichment a brief head start only.
+  return valueWithin(enriched, flights, 750, "flight enrichment");
 }
 
 // ADSB.lol remains authoritative for the aircraft's live position and
@@ -890,14 +1118,18 @@ async function aircraftDetails(icao24, store, fetcher) {
   }
 }
 
-async function adsbLolRoutes(aircraft, fetcher) {
+async function adsbLolRoutes(aircraft, env) {
   const planes = aircraft
     .filter(a => typeof a.flight === "string" && a.flight.trim() && numberOrNull(a.lat) !== null && numberOrNull(a.lon) !== null)
     .slice(0, 20)
     .map(a => ({ callsign: a.flight.trim(), lat: a.lat, lng: a.lon }));
   if (!planes.length) return [];
   try {
-    const response = await fetchProvider(fetcher, "https://api.adsb.lol/api/0/routeset", { method: "POST", headers: { "Content-Type": "application/json", "Referer": "https://adsb.lol/" }, body: JSON.stringify({ planes }) });
+    const response = await fetchAdsbLol(env, "/api/0/routeset", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "Referer": "https://adsb.lol/" },
+      body: JSON.stringify({ planes }),
+    });
     if (!response.ok) throw new Error(`ADSB.lol routeset returned ${response.status}`);
     const routes = await response.json();
     return Array.isArray(routes) ? routes : [];
@@ -913,31 +1145,32 @@ async function openSkyFlights(device, store, env) {
   const latitudeDelta = device.radiusKm / 111.32;
   const longitudeDelta = device.radiusKm / (111.32 * Math.max(.1, Math.cos(device.latitude * Math.PI / 180)));
   const params = new URLSearchParams({ lamin: String(device.latitude - latitudeDelta), lamax: String(device.latitude + latitudeDelta), lomin: String(device.longitude - longitudeDelta), lomax: String(device.longitude + longitudeDelta) });
-  const headers = {};
-  if (env.OPEN_SKY_CLIENT_ID && env.OPEN_SKY_CLIENT_SECRET) {
+  // This is a resilience fallback, so avoid placing OAuth in front of the
+  // actual position request. The public feed is often enough and starts
+  // immediately; only pay the token round-trip if it rate-limits us.
+  let response = await fetchProvider(fetcher, `https://opensky-network.org/api/states/all?${params}`);
+  if (!response.ok && env.OPEN_SKY_CLIENT_ID && env.OPEN_SKY_CLIENT_SECRET) {
     try {
-      headers.Authorization = `Bearer ${await getOpenSkyToken(env, fetcher)}`;
+      const token = await getOpenSkyToken(env, fetcher);
+      response = await fetchProvider(fetcher, `https://opensky-network.org/api/states/all?${params}`, {
+        headers: { Authorization: `Bearer ${token}` }
+      });
     } catch (error) {
-      // OpenSky's public read endpoint remains useful during an OAuth outage.
-      // Never let optional credentials turn a working fallback into no data.
-      console.log("OpenSky OAuth unavailable; trying public feed", error instanceof Error ? error.message : String(error));
+      console.log("OpenSky OAuth fallback unavailable", error instanceof Error ? error.message : String(error));
     }
-  }
-  let response = await fetchProvider(fetcher, `https://opensky-network.org/api/states/all?${params}`, { headers });
-  if (!response.ok && headers.Authorization) {
-    console.log(`OpenSky authenticated feed returned ${response.status}; retrying public feed`);
-    response = await fetchProvider(fetcher, `https://opensky-network.org/api/states/all?${params}`);
   }
   if (!response.ok) throw new Error(`OpenSky returned ${response.status}`);
   const data = await response.json();
   const aircraft = Array.isArray(data.states) ? data.states : [];
+  const now = unix();
   const flights = aircraft
-    .filter(s => s[5] !== null && s[6] !== null && (device.includeGrounded || !s[8]))
+    .filter(s => s[5] !== null && s[6] !== null && (device.includeGrounded || !s[8]) &&
+      (s[4] === null || s[4] === undefined || !Number.isFinite(Number(s[4])) || now - Number(s[4]) <= MAX_LIVE_POSITION_AGE_SECONDS))
     .map(s => normalizeOpenSkyState(s, device))
     .filter(Boolean)
     .sort((a, b) => a.distanceKm - b.distanceKm)
     .slice(0, 20);
-  return valueWithin(enrichAirLabsRoutes(flights, store, env, fetcher), flights, OPTIONAL_ENRICHMENT_BUDGET_MS, "OpenSky route enrichment");
+  return valueWithin(enrichAirLabsRoutes(flights, store, env, fetcher), flights, 750, "OpenSky route enrichment");
 }
 
 async function getOpenSkyToken(env, fetcher) {
@@ -1031,13 +1264,13 @@ const TICKET_TO_CALLSIGNS = Object.freeze({
   TS: [{ code: "TSC", name: "Air Transat" }], UA: [{ code: "UAL", name: "United Airlines" }],
   AA: [{ code: "AAL", name: "American Airlines" }], DL: [{ code: "DAL", name: "Delta Air Lines" }],
 });
-async function routeForTrackedCandidate(identifier, fetcher) {
+async function routeForTrackedCandidate(identifier, env) {
   try {
-    const response = await fetchProvider(fetcher, `https://api.adsb.lol/v2/callsign/${encodeURIComponent(identifier)}`);
+    const response = await fetchAdsbLol(env, `/v2/callsign/${encodeURIComponent(identifier)}`);
     if (!response.ok) return null;
     const aircraft = (await response.json()).ac?.find(item => numberOrNull(item.lat) !== null && numberOrNull(item.lon) !== null);
     if (!aircraft) return null;
-    const routes = await adsbLolRoutes([aircraft], fetcher);
+    const routes = await adsbLolRoutes([aircraft], env);
     const route = routes.find(item => item.callsign?.trim() === identifier);
     const airports = route?._airports?.filter(airport => airport.iata || airport.icao) || [];
     if (airports.length < 2) return null;
@@ -1062,9 +1295,8 @@ async function resolveTrackedFlight(request, store, env) {
   const [, airline, number] = ticket;
   const candidates = (TICKET_TO_CALLSIGNS[airline] || []).map(({ code, name }) => ({ identifier: `${code}${number}`, statusIdentifier: input, label: `${name} · ${code}${number}` }));
   if (!candidates.length) candidates.push({ identifier: input, statusIdentifier: input, label: `Use ${input} as the live callsign` });
-  const fetcher = env.fetch || fetch;
   await Promise.all(candidates.map(async candidate => {
-    candidate.route = await routeForTrackedCandidate(candidate.identifier, fetcher);
+    candidate.route = await routeForTrackedCandidate(candidate.identifier, env);
   }));
   return json({ input, identifierType, candidates, needsChoice: candidates.length > 1 });
 }
@@ -1119,8 +1351,16 @@ export class D1Store {
   async findDeviceByKeyHash(keyHash, now) { return deviceRow(await this.db.prepare("SELECT * FROM devices WHERE api_key_hash = ? OR (previous_api_key_hash = ? AND previous_key_expires_at > ?)").bind(keyHash, keyHash, now).first()); }
   async getDevice(id) { return deviceRow(await this.db.prepare("SELECT * FROM devices WHERE id=?").bind(id).first()); }
   async listDevices() { const { results } = await this.db.prepare("SELECT * FROM devices ORDER BY name COLLATE NOCASE, id").all(); return results.map(deviceRow); }
+  async getProviderUsage(month) { const { results } = await this.db.prepare("SELECT provider, requests FROM provider_usage WHERE usage_month = ?").bind(month).all(); return Object.fromEntries(results.map(row => [row.provider, row.requests])); }
+  async recordProviderHealth(provider, outcome, now) { const hour = Math.floor(now / 3600) * 3600; await this.db.prepare("INSERT INTO provider_health_hourly (hour, provider, outcome, requests) VALUES (?, ?, ?, 1) ON CONFLICT(hour, provider, outcome) DO UPDATE SET requests = requests + 1").bind(hour, provider, outcome).run(); if (now % 100 < 3) await this.db.prepare("DELETE FROM provider_health_hourly WHERE hour < ?").bind(hour - 7 * 86400).run(); }
+  async getProviderHealth(since) { const { results } = await this.db.prepare("SELECT hour, provider, outcome, requests FROM provider_health_hourly WHERE hour >= ? ORDER BY hour").bind(Math.floor(since / 3600) * 3600).all(); return results; }
   async setFirmwareChannel(id, channel, now) { await this.db.prepare("UPDATE devices SET firmware_channel=?, updated_at=? WHERE id=?").bind(channel, now, id).run(); return this.getDevice(id); }
   async noteDeviceCheckin(id, version, now) { await this.db.prepare("UPDATE devices SET last_firmware_version=?, last_seen_at=? WHERE id=?").bind(version, now, id).run(); }
+  async listFirmwareBuilds() { const { results } = await this.db.prepare("SELECT label, version, url, sha256, commit_sha AS commitSha, created_at AS createdAt FROM firmware_builds ORDER BY version DESC").all(); return results; }
+  async getFirmwareTarget(id) { return await this.db.prepare("SELECT b.label, b.version, b.url, b.sha256, d.id AS deploymentId FROM firmware_deployments d JOIN firmware_builds b ON b.label=d.build_label WHERE d.device_id=? ORDER BY d.id DESC LIMIT 1").bind(id).first(); }
+  async deployFirmware(ids, label, now) { await this.db.batch(ids.map(id => this.db.prepare("INSERT INTO firmware_deployments (device_id, build_label, created_at) VALUES (?, ?, ?)").bind(id, label, now))); }
+  async putDeviceDiagnostics(id, data, now) { await this.db.prepare("INSERT INTO device_diagnostics (device_id, diagnostics_json, reported_at) VALUES (?, ?, ?) ON CONFLICT(device_id) DO UPDATE SET diagnostics_json=excluded.diagnostics_json, reported_at=excluded.reported_at").bind(id, JSON.stringify(data), now).run(); }
+  async listDeviceDiagnostics() { const { results } = await this.db.prepare("SELECT device_id, diagnostics_json, reported_at FROM device_diagnostics").all(); return Object.fromEntries(results.map(row => [row.device_id, { ...JSON.parse(row.diagnostics_json), reportedAt: row.reported_at }])); }
   async getSnapshot(id) { const r = await this.db.prepare("SELECT payload_json, fetched_at FROM flight_snapshots WHERE device_id = ?").bind(id).first(); return r && { payload: JSON.parse(r.payload_json), fetchedAt: r.fetched_at }; }
   async putSnapshot(id, payload, now) { await this.db.prepare("INSERT INTO flight_snapshots (device_id, payload_json, fetched_at) VALUES (?, ?, ?) ON CONFLICT(device_id) DO UPDATE SET payload_json=excluded.payload_json, fetched_at=excluded.fetched_at").bind(id, JSON.stringify(payload), now).run(); }
   async deleteSnapshot(id) { await this.db.prepare("DELETE FROM flight_snapshots WHERE device_id = ?").bind(id).run(); }

@@ -77,7 +77,15 @@ wrangler secret put AIRLABS_API_KEY
 
 ### Provision a real display
 
-After the migrations have been applied, generate a new device key and the matching hashed database record locally:
+For a blank Waveshare ESP32-S3 board, connect just that board and run this from the repository root, choosing a firmware version from the admin catalog:
+
+```sh
+python3 esp32-rgb-matrix-hello/tools/provision_board.py --version 0.16 --name "New Plane Display"
+```
+
+Substitute the version you intend to install. The tool needs Python with `cryptography`, PlatformIO, Node 20 or later, and Wrangler access to the production D1 database. If boot files are missing it builds them first. It generates a unique credential, stores only its hash in D1, checks the release SHA-256, and flashes the credential and release image over USB. The default location is the YYZ airport reference point with a 50 km radius. The user can configure Wi-Fi using the display's QR code afterwards. It refuses to overwrite a board with existing settings. If interrupted, follow the printed `--resume` instruction for the same board; the private temporary recovery bundle contains the credential and is deleted after success.
+
+For the browser simulator or manual setup, generate a device key and the matching hashed database record locally:
 
 ```sh
 node tools/provision-device.mjs --id kitchen-display --name "Kitchen display" --latitude 53.5461 --longitude -113.4938 --radius-km 50
@@ -89,7 +97,7 @@ Do not put the Worker on a paid usage plan unless you deliberately want paid ove
 
 ### GitHub Actions deployment (separate Cloudflare account)
 
-The repository includes `.github/workflows/deploy.yml`. It tests every push to `main`, then applies remaining D1 migrations and deploys the Worker. It intentionally uses GitHub Actions rather than Cloudflare's Git integration, so the GitHub account can remain connected to a different Cloudflare account.
+The repository includes `.github/workflows/deploy.yml`. In the updated workflow, pushes to `main` run backend tests only. A manually dispatched run creates a firmware candidate; it does not deploy the Worker, update a fleet manifest, or send firmware to displays. The workflow change takes effect only after it is merged to the default branch.
 
 ## Fleet administration and firmware channels
 
@@ -98,17 +106,26 @@ secret (`ADMIN_SETUP_TOKEN`) in a fragment URL such as
 `https://your-worker.example/admin#the-secret`; after that, fleet access is
 passkey-only. The fragment is never sent to the server as part of a page URL.
 
-Each display has one firmware channel:
+Displays only receive an OTA manifest when a build is explicitly selected for them. Use USB or a LAN upload while iterating on a display.
 
-- **Stable** receives releases created automatically when `main` changes.
-- **Preview** receives only a manually dispatched **Preview** release from the
-  GitHub Actions workflow.
-- **Local** never receives a cloud OTA manifest. Use USB or a LAN upload while
-  iterating on this display; it cannot accidentally update another display.
+The updated workflow creates GitHub release candidates named
+`firmware-MAJOR.MINOR` and registers them in D1 without deploying them. The
+admin page can explicitly select a candidate for one display or the fleet.
+`MINOR` is the
+workflow run number, which increases across runs and may have gaps. `MAJOR`
+defaults to 0 and changes only when the repository variable
+`FIRMWARE_MAJOR_VERSION` is changed manually. The build label is separate from
+the legacy integer firmware version.
 
-Set one test board to Local for day-to-day development. When you want to test a
-candidate OTA, switch it to Preview, run the workflow manually with the Preview
-channel, and promote the same reviewed commit by merging it to `main`.
+Local builds use `MAJOR.MINOR-tN` labels, where `N` is a local build counter
+under `.pio` and `MINOR` is `PLANE_DISPLAY_RELEASE_VERSION` (defaults to 0).
+Set `PLANE_DISPLAY_MAJOR_VERSION` to the intended major version when building
+locally. A specific label may be supplied using `PLANE_DISPLAY_BUILD_LABEL`.
+The server offers firmware only after explicit selection. The updated device
+firmware uses a separate deployment sequence to accept an older selected build;
+older firmware can only install a newer integer version and needs an initial
+upgrade before it can roll back. USB test builds report their `-tN` label.
+The fresh-board provisioner records that its release image was installed by USB. For other manually flashed release images, the source may be `unknown`.
 
 Create a GitHub environment named `production` and add these environment secrets there:
 
