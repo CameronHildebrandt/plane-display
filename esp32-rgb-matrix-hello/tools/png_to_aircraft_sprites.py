@@ -39,6 +39,11 @@ def read_mask(path: Path):
             r, g, b, a = pixels[x, y]
             if a == 0 or (r, g, b) == (0, 0, 0):
                 continue
+            # Some sprite editors round #AAAAAA to #ABABAB. Both designate
+            # the same steady white navigation light, not a dithered body pixel.
+            if (r, g, b) == (171, 171, 171):
+                colors[(170, 170, 170)].append((x, y))
+                continue
             if r == g == b and (r, g, b) not in colors:
                 if monochrome[x, y]:
                     colors[(255, 255, 255)].append((x, y))

@@ -117,10 +117,13 @@ defaults to 0 and changes only when the repository variable
 `FIRMWARE_MAJOR_VERSION` is changed manually. The build label is separate from
 the legacy integer firmware version.
 
-Local builds use `MAJOR.MINOR-tN` labels, where `N` is a local build counter
-under `.pio` and `MINOR` is `PLANE_DISPLAY_RELEASE_VERSION` (defaults to 0).
-Set `PLANE_DISPLAY_MAJOR_VERSION` to the intended major version when building
-locally. A specific label may be supplied using `PLANE_DISPLAY_BUILD_LABEL`.
+Local builds use `MAJOR.MINOR-tN` labels based on the nearest firmware release
+tag on the branch's first-parent history. Fetch release tags with
+`git fetch --tags` when starting work or after new releases; Git can only
+identify tags available locally. `N` starts at zero for each release base and
+increments using a local counter under `.pio`. A specific label may be supplied
+using `PLANE_DISPLAY_BUILD_LABEL`. The separate legacy integer firmware version
+still defaults to 0 for local builds.
 The server offers firmware only after explicit selection. The updated device
 firmware uses a separate deployment sequence to accept an older selected build;
 older firmware can only install a newer integer version and needs an initial
