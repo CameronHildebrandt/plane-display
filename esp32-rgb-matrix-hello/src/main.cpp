@@ -2,6 +2,7 @@
 #include <ctype.h>
 #include <ArduinoJson.h>
 #include <ESP32-HUB75-MatrixPanel-I2S-DMA.h>
+#include "aircraft_strobe.h"
 #include <HTTPClient.h>
 #include <Preferences.h>
 #include <qrcode.h>
@@ -231,6 +232,7 @@ bool bootButtonWasPressed = false;
 unsigned long lastBootButtonPressMillis = 0;
 unsigned long nextFlightRotationMillis = 0;
 unsigned long nextRouteAnimationMillis = 0;
+unsigned long nextAircraftAnimationMillis = 0;
 unsigned long nextRotationIndicatorMillis = 0;
 unsigned long routeSceneStartMillis = 0;
 unsigned long rotationIndicatorResetStartMillis = 0;
@@ -250,6 +252,7 @@ uint8_t rotationPipTo = 0;
 unsigned long rotationPipTransitionStartMillis = 0;
 unsigned long nextTransitionFrameMillis = 0;
 unsigned long nextNoPlanesAnimationMillis = 0;
+unsigned long nextNoPlanesStrobeMillis = 0;
 unsigned long lastDisplayMaintenanceWipeMillis = 0;
 int16_t noPlanesSpriteX = -kNoPlanesSpriteWidth;
 uint8_t noPlanesAircraftSprite = 0;
@@ -1470,6 +1473,16 @@ IndicatorRgb interpolateProgressRgb(const IndicatorRgb& from, bool fromIsBrand,
                   fromValue + (toValue - fromValue) * progress);
 }
 
+// The indicator owns this small area while a flight is displayed. Cache the
+// last pixels sent to the panel so unchanged LEDs are never repainted.
+uint16_t rotationIndicatorPixels[kRotationIndicatorHeight][kRotationIndicatorWidth];
+bool rotationIndicatorPixelsValid = false;
+
+void clearMatrixForScene(uint16_t color) {
+  rotationIndicatorPixelsValid = false;
+  matrix.fillScreen(color);
+}
+
 void drawRotationIndicator() {
   if (routeCount == 0 || !showingFlightPage()) return;
   constexpr int16_t x = 1;
@@ -1488,52 +1501,54 @@ void drawRotationIndicator() {
                              kIndicatorTransitionMillis;
     activeBrand = interpolateProgressRgb(currentBrand, currentHasBrand, nextBrand, nextHasBrand, transition);
   }
-  const uint16_t brightBrand = visibleColor(activeBrand.red, activeBrand.green, activeBrand.blue);
   // Preserve the indicator's existing roughly 10% resting brightness.
   const uint8_t dimRed = static_cast<uint8_t>(activeBrand.red / 10);
   const uint8_t dimGreen = static_cast<uint8_t>(activeBrand.green / 10);
   const uint8_t dimBlue = static_cast<uint8_t>(activeBrand.blue / 10);
-  matrix.fillRect(x, y, kRotationIndicatorWidth, kRotationIndicatorHeight, black);
+  uint16_t pixels[kRotationIndicatorHeight][kRotationIndicatorWidth] = {};
+  for (int row = 0; row < kRotationIndicatorHeight; ++row) {
+    for (int column = 0; column < kRotationIndicatorWidth; ++column) pixels[row][column] = black;
+  }
 
   // Keep the original 1px gap through 16 aircraft. Above that, fit each of
   // the remaining positions contiguously rather than hiding aircraft.
   const uint8_t pipCount = min<uint8_t>(routeCount, kMaxRoutableFlights);
   const uint8_t activePip = rotationIndicatorPipForRoute(routeIndex);
+  const unsigned long bubbleElapsed = rotationPipTransitionActive
+      ? millis() - rotationPipTransitionStartMillis : 0;
+  const float bubbleProgress = rotationPipTransitionActive
+      ? constrain(static_cast<float>(bubbleElapsed) / kRotationPipBubbleMillis, 0.0f, 1.0f) : 0.0f;
+  const bool wrapping = rotationPipTransitionActive && rotationPipTo < rotationPipFrom;
+  const bool moving = rotationPipTransitionActive && bubbleProgress < 1.0f;
   for (uint8_t pip = 0; pip < pipCount; ++pip) {
-    // The current card owns a full-brightness dot for its entire scene,
-    // including its drop-out. The moving bubble is additive; it must never
-    // temporarily demote the active dot to the inactive preview brightness.
-    const bool stableActive = pip == activePip;
+    uint8_t brightness = pip == activePip ? 255 : 52;
+    if (rotationPipTransitionActive) {
+      if (wrapping) {
+        const float fade = easeInOut(bubbleProgress);
+        if (pip == rotationPipFrom) brightness = static_cast<uint8_t>(255 - 203 * fade);
+        if (pip == rotationPipTo) brightness = static_cast<uint8_t>(52 + 203 * fade);
+      } else {
+        // Once the bubble departs, the old dot becomes idle; the new one
+        // becomes active only when the bubble reaches it.
+        if (pip == rotationPipFrom) brightness = bubbleProgress < (routeCount <= 16 ? 1.0f / 3.0f : 0.5f) ? 255 : 52;
+        if (pip == rotationPipTo) brightness = bubbleProgress >= (routeCount <= 16 ? 2.0f / 3.0f : 0.5f) ? 255 : 52;
+      }
+    }
     const IndicatorRgb pipBrand = rotationIndicatorRgb(routes[pip]);
-    // Dots alone get the stronger inactive preview; the two progress bars
-    // deliberately retain their established resting brightness.
-    const uint8_t brightness = stableActive ? 255 : 52;
-    matrix.drawPixel(x + rotationIndicatorPipOffset(pip), y + 1,
-                     visibleColor(static_cast<uint8_t>(pipBrand.red * brightness / 255),
-                                  static_cast<uint8_t>(pipBrand.green * brightness / 255),
-                                  static_cast<uint8_t>(pipBrand.blue * brightness / 255)));
+    pixels[1][rotationIndicatorPipOffset(pip)] =
+        visibleColor(static_cast<uint8_t>(pipBrand.red * brightness / 255),
+                     static_cast<uint8_t>(pipBrand.green * brightness / 255),
+                     static_cast<uint8_t>(pipBrand.blue * brightness / 255));
   }
 
-  if (rotationPipTransitionActive) {
-    const unsigned long elapsed = millis() - rotationPipTransitionStartMillis;
-    int16_t bubbleX = x + rotationIndicatorPipOffset(rotationPipFrom);
-    if (rotationPipTo > rotationPipFrom) {
-      // In the spaced mode, the dark LED between pips is the bubble's travel
-      // lane. Dense mode settles directly into the adjacent position.
-      if (routeCount <= 16 && elapsed >= kRotationPipBubbleMillis / 3 && elapsed < 2 * kRotationPipBubbleMillis / 3) {
-        bubbleX += 1;
-      } else if (elapsed >= 2 * kRotationPipBubbleMillis / 3) {
-        bubbleX = x + rotationIndicatorPipOffset(rotationPipTo);
-      }
-    } else if (rotationPipTo < rotationPipFrom) {
-      // The last-to-first transition loops through the otherwise-unused outer
-      // pixels, retaining the same little travelling-bubble feel.
-      const uint8_t phase = min<uint8_t>(3, elapsed * 4 / kRotationPipBubbleMillis);
-      static constexpr int8_t kWrapOffsets[] = {0, 1, 2, -1};
-      bubbleX = x + rotationIndicatorPipOffset(rotationPipFrom) + kWrapOffsets[phase];
-      if (phase == 3) bubbleX = x + rotationIndicatorPipOffset(rotationPipTo);
-    }
-    matrix.drawPixel(bubbleX, y + 1, brightBrand);
+  if (moving && !wrapping && routeCount <= 16 && bubbleProgress >= 1.0f / 3.0f &&
+      bubbleProgress < 2.0f / 3.0f) {
+    bool fromHasBrand = false, toHasBrand = false;
+    progressIndicatorRgb(routes[rotationPipFrom], fromHasBrand);
+    progressIndicatorRgb(routes[rotationPipTo], toHasBrand);
+    const IndicatorRgb bubble = interpolateProgressRgb(rotationIndicatorRgb(routes[rotationPipFrom]), fromHasBrand,
+        rotationIndicatorRgb(routes[rotationPipTo]), toHasBrand, bubbleProgress);
+    pixels[1][rotationIndicatorPipOffset(rotationPipFrom) + 1] = visibleColor(bubble.red, bubble.green, bubble.blue);
   }
 
   float completion = 0.0f;
@@ -1553,8 +1568,17 @@ void drawRotationIndicator() {
     const uint8_t red = static_cast<uint8_t>(dimRed + (activeBrand.red - dimRed) * level);
     const uint8_t green = static_cast<uint8_t>(dimGreen + (activeBrand.green - dimGreen) * level);
     const uint8_t blue = static_cast<uint8_t>(dimBlue + (activeBrand.blue - dimBlue) * level);
-    matrix.drawPixel(x + column, y + 3, visibleColor(red, green, blue));
+    pixels[3][column] = visibleColor(red, green, blue);
   }
+  for (int row = 0; row < kRotationIndicatorHeight; ++row) {
+    for (int column = 0; column < kRotationIndicatorWidth; ++column) {
+      if (!rotationIndicatorPixelsValid || rotationIndicatorPixels[row][column] != pixels[row][column]) {
+        matrix.drawPixel(x + column, y + row, pixels[row][column]);
+        rotationIndicatorPixels[row][column] = pixels[row][column];
+      }
+    }
+  }
+  rotationIndicatorPixelsValid = true;
 }
 
 const char* airportCity(const char* code) {
@@ -1750,7 +1774,9 @@ void drawTelemetryValues(const Route& route) {
   // The former right-column telemetry rows are now occupied by the aircraft
   // panel and its two captions. Clear the remaining lower area on every card
   // paint so a prior speed, track, or ETA can never survive the layout swap.
-  matrix.fillRect(95, 35, 32, 25, black);
+  // The 33-pixel aircraft extends through row 35; its last row must remain
+  // untouched, including any navigation light placed at the tail.
+  matrix.fillRect(95, 36, 32, 24, black);
 
   char altitude[12], verticalSpeed[12];
   if (route.altFt >= 0) snprintf(altitude, sizeof(altitude), "%d", route.altFt);
@@ -1769,7 +1795,7 @@ void drawRoute(const Route& route, uint8_t position, uint8_t total) {
   const uint16_t primaryWhite = matrix.color565(255, 255, 255);
 
   showingNoPlanes = false;
-  matrix.fillScreen(black);
+  clearMatrixForScene(black);
   drawRouteChrome(route);
   drawAirportRoute(route, 34, 4, primaryWhite);
 
@@ -1855,7 +1881,24 @@ AircraftSprite aircraftSpriteForType(const char* type) {
 
 bool aircraftNightMode = false;
 
+// The nighttime aircraft body is 40% white, regardless of its strobe state.
+constexpr uint8_t kNightAircraftBrightness = 102;
+constexpr unsigned long kAircraftFrameMillis = 25;
+
+unsigned aircraftStrobeCountForSprite(uint8_t index) {
+  static uint16_t counts[kAircraftSpriteCount] = {};
+  // Store count + 1 so an uninitialized entry is distinct from zero lights.
+  if (!counts[index]) counts[index] = 1 + aircraftStrobeCount(
+      kAircraftStrobeMasks[index], kAircraftSpriteDimensions[index]);
+  return counts[index] - 1;
+}
+
+int activeAircraftStrobe(uint8_t index, unsigned long frame) {
+  return aircraftNightMode ? aircraftStrobeActiveIndex(aircraftStrobeCountForSprite(index), frame) : -1;
+}
+
 uint8_t aircraftPixelBrightness(AircraftSprite sprite, int x, int y, unsigned long frame) {
+  frame /= 5; // Preserve the existing 125 ms prop and rotor animation.
   const uint8_t index = static_cast<uint8_t>(sprite);
   if (index >= kAircraftSpriteCount || x < 0 || y < 0 || x >= kAircraftSpriteDimensions[index] || y >= kAircraftSpriteDimensions[index]) return 0;
   const uint64_t bit = 1ULL << (32 - x);
@@ -1911,11 +1954,15 @@ uint16_t aircraftPixelColor(AircraftSprite sprite, int x, int y, unsigned long f
     if (!aircraftNightMode) return matrix.color565(255, 255, 255);
     if (kAircraftRedLightMasks[index][y] & bit) return visibleColor(255, 0, 0);
     if (kAircraftGreenLightMasks[index][y] & bit) return visibleColor(0, 255, 0);
-    const uint8_t level = frame % 16 < 12 ? 128 : 255;
-    return matrix.color565(level, level, level);
+    if (aircraftStrobeIsBright(kAircraftStrobeMasks[index],
+        kAircraftSpriteDimensions[index], y, bit, activeAircraftStrobe(index, frame))) {
+      return matrix.color565(255, 255, 255);
+    }
+    // Use exactly the same value and colour conversion as a solid body pixel.
+    return matrix.color565(kNightAircraftBrightness, kNightAircraftBrightness, kNightAircraftBrightness);
   }
   const uint8_t brightness = aircraftPixelBrightness(sprite, x, y, frame);
-  const uint8_t level = aircraftNightMode ? (static_cast<uint16_t>(brightness) * 128 / 255) : brightness;
+  const uint8_t level = aircraftNightMode ? (static_cast<uint16_t>(brightness) * kNightAircraftBrightness / 255) : brightness;
   return matrix.color565(level, level, level);
 }
 
@@ -1925,7 +1972,7 @@ void drawAircraftSprite(AircraftSprite sprite, int16_t x, int16_t y, uint16_t co
   const uint8_t spriteIndex = static_cast<uint8_t>(sprite);
   if (spriteIndex >= kAircraftSpriteCount) return;
   const uint8_t spriteSize = kAircraftSpriteDimensions[spriteIndex];
-  const unsigned long frame = millis() / 125;
+  const unsigned long frame = millis() / kAircraftFrameMillis;
   aircraftSpriteFrame = frame;
   for (uint8_t row = 0; row < spriteSize; ++row) {
     for (uint8_t column = 0; column < spriteSize; ++column) {
@@ -1937,7 +1984,7 @@ void drawAircraftSprite(AircraftSprite sprite, int16_t x, int16_t y, uint16_t co
 
 void animateAircraftSprite(AircraftSprite sprite, int16_t x, int16_t y) {
   const uint8_t index = static_cast<uint8_t>(sprite);
-  const unsigned long frame = millis() / 125;
+  const unsigned long frame = millis() / kAircraftFrameMillis;
   if (frame == aircraftSpriteFrame) return;
   const uint8_t size = kAircraftSpriteDimensions[index];
   for (uint8_t row = 0; row < size; ++row) {
@@ -1981,7 +2028,7 @@ void drawNoPlanesAircraftSprite(AircraftSprite sprite, int16_t x, int16_t y, uin
   const uint8_t spriteSize = kAircraftSpriteDimensions[spriteIndex];
   for (uint8_t row = 0; row < spriteSize; ++row) {
     for (uint8_t column = 0; column < spriteSize; ++column) {
-      const uint16_t pixel = aircraftPixelColor(sprite, column, row, millis() / 125);
+      const uint16_t pixel = aircraftPixelColor(sprite, column, row, millis() / kAircraftFrameMillis);
       if (pixel) {
         drawNoPlanesSpritePixel(x, y, spriteSize, column, row, pixel);
       }
@@ -1996,6 +2043,8 @@ struct NoPlanesScene {
   AircraftSprite nextSprite;
   int16_t nextX;
 };
+
+unsigned long noPlanesSpriteFrame = 0;
 
 uint16_t noPlanesSpriteHasPixel(AircraftSprite sprite, int16_t spriteX, int16_t spriteY,
                             int16_t panelX, int16_t panelY, unsigned long frame) {
@@ -2019,33 +2068,68 @@ uint16_t noPlanesSceneHasPixel(const NoPlanesScene& scene, int16_t panelX, int16
 }
 
 void drawNoPlanesSceneDelta(const NoPlanesScene& before, const NoPlanesScene& after) {
-  static unsigned long previousFrame = 0;
-  const unsigned long frame = millis() / 125;
+  const unsigned long frame = millis() / kAircraftFrameMillis;
   // Only the pixels whose composited value changes are written. Although the
   // test spans the small fixed flight lane, it is sprite-data driven: moving
   // or replacing any 33×33 source asset automatically produces its own true
   // leading/trailing edges without per-sprite paint code.
   for (int16_t y = 12; y < 12 + kAircraftSpriteMaskSize; ++y) {
     for (int16_t x = 0; x < matrix.width(); ++x) {
-      const uint16_t wasLit = noPlanesSceneHasPixel(before, x, y, previousFrame);
+      const uint16_t wasLit = noPlanesSceneHasPixel(before, x, y, noPlanesSpriteFrame);
       const uint16_t isLit = noPlanesSceneHasPixel(after, x, y, frame);
       if (wasLit != isLit) matrix.drawPixel(x, y, isLit);
     }
   }
-  previousFrame = frame;
+  noPlanesSpriteFrame = frame;
+}
+
+// Between parade movement steps, only visit the pixels that can change when
+// a strobe switches. Composite both aircraft so overlaps stay correct.
+void animateNoPlanesStrobes() {
+  if (!aircraftNightMode) return;
+  const unsigned long frame = millis() / kAircraftFrameMillis;
+  const NoPlanesScene scene = {
+      static_cast<AircraftSprite>(noPlanesAircraftSprite), noPlanesSpriteX,
+      nextNoPlanesSpriteActive, static_cast<AircraftSprite>(nextNoPlanesAircraftSprite), nextNoPlanesSpriteX,
+  };
+  const uint8_t primary = static_cast<uint8_t>(scene.primarySprite);
+  const uint8_t secondary = static_cast<uint8_t>(scene.nextSprite);
+  const bool changed = activeAircraftStrobe(primary, noPlanesSpriteFrame) != activeAircraftStrobe(primary, frame) ||
+      (scene.hasNextSprite && activeAircraftStrobe(secondary, noPlanesSpriteFrame) != activeAircraftStrobe(secondary, frame));
+  if (!changed) return;
+  for (int plane = 0; plane < (scene.hasNextSprite ? 2 : 1); ++plane) {
+    const uint8_t index = plane ? secondary : primary;
+    const int16_t left = plane ? scene.nextX : scene.primaryX;
+    const uint8_t size = kAircraftSpriteDimensions[index];
+    for (uint8_t row = 0; row < size; ++row) {
+      const uint64_t affected = kAircraftSpriteMasks[index][row] | kAircraftPropMasks[index][row] |
+          kAircraftSweepMasks[index][row] | kAircraftStrobeMasks[index][row];
+      for (uint8_t column = 0; column < size; ++column) {
+        if (!(affected & (1ULL << (32 - column)))) continue;
+        const int16_t px = left + size - 1 - row;
+        const int16_t py = 12 + column;
+        if (px < 0 || px >= matrix.width()) continue;
+        const uint16_t before = noPlanesSceneHasPixel(scene, px, py, noPlanesSpriteFrame);
+        const uint16_t after = noPlanesSceneHasPixel(scene, px, py, frame);
+        if (before != after) matrix.drawPixel(px, py, after);
+      }
+    }
+  }
+  noPlanesSpriteFrame = frame;
 }
 
 void drawNoPlanesFrame() {
   const uint16_t black = matrix.color565(0, 0, 0);
   const uint16_t white = matrix.color565(255, 255, 255);
   const uint16_t dimWhite = matrix.color565(100, 100, 100);
-  matrix.fillScreen(black);
+  clearMatrixForScene(black);
   drawNoPlanesAircraftSprite(static_cast<AircraftSprite>(noPlanesAircraftSprite), noPlanesSpriteX, 12, white);
   if (nextNoPlanesSpriteActive) {
     drawNoPlanesAircraftSprite(static_cast<AircraftSprite>(nextNoPlanesAircraftSprite),
                                nextNoPlanesSpriteX, 12, white);
   }
   drawMinecraftCentered("no planes", 54, dimWhite);
+  noPlanesSpriteFrame = millis() / kAircraftFrameMillis;
 }
 
 void drawNoPlanes() {
@@ -2116,7 +2200,7 @@ void playBootAnimation() {
   float redProgress = 0.0f;
   float blueProgress = 0.0f;
   float purpleProgress = 0.0f;
-  matrix.fillScreen(matrix.color565(0, 0, 0));
+  clearMatrixForScene(matrix.color565(0, 0, 0));
   while (millis() - started < totalMillis) {
     const unsigned long elapsed = millis() - started;
     const float nextRed = bootChevronProgress(elapsed, 0);
@@ -2618,7 +2702,7 @@ void updateLetterTransition() {
       // This safe handoff point is the only time we deliberately reset every
       // physical LED. It clears any long-lived residual colour without making
       // the otherwise-stationary card flicker during its scene.
-      matrix.fillScreen(matrix.color565(0, 0, 0));
+      clearMatrixForScene(matrix.color565(0, 0, 0));
       drawRoute(routes[routeIndex], routeIndex + 1, routeCount);
       drawRotationIndicator();
       lastDisplayMaintenanceWipeMillis = routeSceneStartMillis;
@@ -2665,6 +2749,7 @@ void updateBootToRouteTransition() {
 
   const unsigned long rollInElapsed = elapsed - kBootExitChevronMillis;
   if (!idleToRouteCardDrawn) {
+    rotationIndicatorPixelsValid = false;
     showingNoPlanes = false;
     drawRouteChrome(routes[routeIndex]);
     idleToRouteCardDrawn = true;
@@ -2689,7 +2774,7 @@ void updateIdleToRouteTransition() {
 
   if (!idleToRouteCardDrawn) {
     showingNoPlanes = false;
-    matrix.fillScreen(matrix.color565(0, 0, 0));
+    clearMatrixForScene(matrix.color565(0, 0, 0));
     drawRouteChrome(routes[routeIndex]);
     idleToRouteCardDrawn = true;
   }
@@ -2928,7 +3013,7 @@ void drawNetworkOfflineScreen() {
   const int16_t left = (matrix.width() / 2) + ((matrix.width() / 2) - qr.size) / 2;
   const int16_t top = (matrix.height() - qr.size) / 2;
   showingNoPlanes = false;
-  matrix.fillScreen(black);
+  clearMatrixForScene(black);
   for (uint8_t y = 0; y < qr.size; ++y) {
     for (uint8_t x = 0; x < qr.size; ++x) {
       if (qrcode_getModule(&qr, x, y)) matrix.drawPixel(left + x, top + y, white);
@@ -3001,7 +3086,7 @@ void drawMatterQr() {
   QRCode qr;
   const uint16_t black = matrix.color565(0, 0, 0);
   const uint16_t white = matrix.color565(255, 255, 255);
-  matrix.fillScreen(black);
+  clearMatrixForScene(black);
   drawMatterQrLabels();
   if (matterOnboardingPayload.isEmpty()) {
     drawCityText("Starting", 32 - cityTextWidth("Starting") / 2, 54, 0, 64, white);
@@ -3034,7 +3119,7 @@ void drawPairingQr(const String& url) {
   const int16_t top = (matrix.height() - qr.size) / 2;
   showingNoPlanes = false;
   pairingQrLoadingPainted = false;
-  matrix.fillScreen(black);
+  clearMatrixForScene(black);
   drawPairingQrLabels();
   for (uint8_t y = 0; y < qr.size; ++y) {
     for (uint8_t x = 0; x < qr.size; ++x) {
@@ -3071,7 +3156,7 @@ void drawPairingQrLoading() {
   if (!pairingQrLoadingPainted) {
     // Paint the static instructions once. Later frames touch only the 13×13
     // spinner area, so the lettering remains perfectly steady while loading.
-    matrix.fillScreen(black);
+    clearMatrixForScene(black);
     drawPairingQrLabels();
     pairingQrLoadingPainted = true;
   }
@@ -3591,7 +3676,7 @@ bool applyMatterDisplayState(bool enabled, uint8_t brightness) {
   preferences.end();
 
   if (!enabled) {
-    matrix.fillScreen(matrix.color565(0, 0, 0));
+    clearMatrixForScene(matrix.color565(0, 0, 0));
     return true;
   }
 
@@ -4163,6 +4248,8 @@ void setup() {
   if (!flightFetchResponse) Serial.println("Flight response buffer unavailable in PSRAM.");
   pinMode(kBootButtonPin, INPUT_PULLUP);
   loadDisplayPreferences();
+  // A startup label makes USB test builds easy to verify on the device.
+  Serial.printf("Firmware build: %s (%s)\n", LED_PLANE_BUILD_LABEL, firmwareInstallSource);
 
   initializeEnvironmentalSensor();
   // Matter must initialize its security and commissioning memory first. The
@@ -4331,11 +4418,16 @@ void loop() {
       !idleToRouteTransitionActive && !routeToIdleTransitionActive && !bootToRouteTransitionActive &&
       millis() >= nextRouteAnimationMillis) {
     refreshActiveMarquees(routes[routeIndex]);
+    nextRouteAnimationMillis = millis() + 75;
+  }
+  if (showingFlightPage() && routeCount > 0 && !letterTransitionActive &&
+      !idleToRouteTransitionActive && !routeToIdleTransitionActive && !bootToRouteTransitionActive &&
+      millis() >= nextAircraftAnimationMillis) {
     const AircraftSprite sprite = aircraftSpriteForType(routes[routeIndex].aircraftType);
     if (sprite != AircraftSprite::Unknown && kAircraftSpriteAnimated[static_cast<uint8_t>(sprite)]) {
       animateAircraftSprite(sprite, 95, 3);
     }
-    nextRouteAnimationMillis = millis() + 75;
+    nextAircraftAnimationMillis = millis() + kAircraftFrameMillis;
   }
   if (showingFlightPage() && routeCount > 0 && !idleToRouteTransitionActive &&
       !routeToIdleTransitionActive && !bootToRouteTransitionActive && millis() >= nextRotationIndicatorMillis) {
@@ -4352,6 +4444,10 @@ void loop() {
   if (showingNoPlanes && showingFlightPage() && millis() >= nextNoPlanesAnimationMillis) {
     advanceNoPlanesAnimation();
     nextNoPlanesAnimationMillis = millis() + kNoPlanesAnimationStepMillis;
+  }
+  if (showingNoPlanes && showingFlightPage() && millis() >= nextNoPlanesStrobeMillis) {
+    animateNoPlanesStrobes();
+    nextNoPlanesStrobeMillis = millis() + kAircraftFrameMillis;
   }
   if (shouldRestart) {
     delay(500);

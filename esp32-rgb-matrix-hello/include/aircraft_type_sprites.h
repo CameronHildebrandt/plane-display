@@ -341,6 +341,7 @@ constexpr AircraftTypeSpriteMapping kAircraftTypeSpriteMappings[] PROGMEM = {
   {"R44", 8},  // single_rotor_helicopter
   {"R66", 8},  // single_rotor_helicopter
   {"RFAL", 14},  // fighter_jet
+  {"RJ85", 7},  // quad_engine_jet
   {"RV6", 1},  // single_engine_prop
   {"RV7", 1},  // single_engine_prop
   {"RV8", 1},  // single_engine_prop

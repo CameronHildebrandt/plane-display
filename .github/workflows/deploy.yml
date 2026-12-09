@@ -27,6 +27,9 @@ jobs:
       - run: npm ci
       - run: npm test
       - run: python3 ../esp32-rgb-matrix-hello/tools/test_provision_board.py
+      - run: python3 ../esp32-rgb-matrix-hello/tools/test_firmware_version.py
+      - run: g++ -std=c++11 ../esp32-rgb-matrix-hello/tools/test_aircraft_strobe.cpp -o /tmp/test_aircraft_strobe && /tmp/test_aircraft_strobe
+      - run: python3 ../esp32-rgb-matrix-hello/tools/test_aircraft_sprite_lights.py
       - run: python3 ../esp32-rgb-matrix-hello/tools/generate_brand_sprites.py
       - run: python3 ../esp32-rgb-matrix-hello/tools/test_brand_sprites.py
       - run: python3 test/test_retire_firmware.py
