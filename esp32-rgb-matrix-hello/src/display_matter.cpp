@@ -213,6 +213,17 @@ bool begin(bool pairing, const char* name, const char* serial, uint32_t pin, uin
   return true;
 }
 
+#ifdef LED_PLANE_TIMING_BENCH
+bool exerciseLight(bool on, uint8_t level) {
+  if (!active) return false;
+  esp_matter::lock::ScopedChipStackLock lock(portMAX_DELAY);
+  auto brightness = esp_matter_nullable_uint8(level);
+  auto power = esp_matter_bool(on);
+  return light.updateAttributeVal(LevelControl::Id, LevelControl::Attributes::CurrentLevel::Id, &brightness) &&
+         light.updateAttributeVal(OnOff::Id, OnOff::Attributes::OnOff::Id, &power);
+}
+#endif
+
 String onboardingUrl() { return active ? Matter.getOnboardingQRCodeUrl() : String(); }
 bool commissioned() { return paired.load(); }
 bool wifiConnected() { return station.load(); }

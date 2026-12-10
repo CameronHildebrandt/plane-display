@@ -23,4 +23,15 @@ From the firmware project directory, build the normal board image with `pio run 
 
 For the on-board timing fixture use `PLATFORMIO_BUILD_SRC_FLAGS=-DLED_PLANE_TIMING_BENCH pio run -e anderson_matter_usb`. It runs synthetic card transitions before and after starting the operational Matter stack, prints both samples over USB, then stops. The fixture skips a board with an enrolled fabric. Reflash the ordinary experimental image afterwards. This test does not create a Home Assistant fabric or exercise encrypted controller subscriptions.
 
+### Anderson USB results
+
+Two 24-second runs on Anderson used the same cards, radar handoffs and full-colour panel. The scheduler targets 30 frames per second. A skipped slot means an entire 33.3 ms render period elapsed past the next scheduled frame. The maximum gap includes smaller variations that do not skip a slot.
+
+| On-board test | Transition frames | Skipped slots | Longest frame gap | Longest draw |
+| --- | ---: | ---: | ---: | ---: |
+| Display alone | 183 | 0 | 34.000 ms | 30.025 ms |
+| Display with operational Matter stack | 183 | 0 | 34.001 ms | 30.626 ms |
+
+The SHTC3 returned a valid reading. Writes to the real light attributes passed the dim, off, wake and off sequence through the ordinary display loop. The fixture leaves the panel off so the next normal boot can be checked for full brightness. The colour depth of the flight screen remained eight bitplanes throughout both timing runs.
+
 Before considering fleet rollout, test commissioning from a phone, sustained slider changes with live traffic, sleep/wake, router outages, power cycles after dim/off, and frame timing with active subscriptions during HTTPS refreshes.

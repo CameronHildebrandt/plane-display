@@ -32,3 +32,18 @@ void runTimingSample(const char* name) {
   Serial.printf("TIMING %s frames=%lu missed=%lu maxGapUs=%lu maxDrawUs=%lu\n", name,
                 frameStats.frames, frameStats.missed, frameStats.maxGap, frameStats.maxDraw);
 }
+
+// Drive real cluster attributes through the SDK and the ordinary render loop.
+// Leave off so the subsequent USB pilot boot also exercises boot recovery.
+void checkLightCommands() {
+  bool ok = true;
+  for (auto state : {std::make_pair(true, 80), std::make_pair(false, 80),
+                     std::make_pair(true, 254), std::make_pair(false, 12)}) {
+    ok &= DisplayMatter::exerciseLight(state.first, state.second);
+    const unsigned long began = millis();
+    do { loop(); delay(1); } while (millis() - began < 100);
+    ok &= matterDisplayEnabled == state.first &&
+          matterBrightness == DisplayMatterRules::panelBrightness(state.second);
+  }
+  Serial.printf("TIMING cluster dim/off/wake/off %s\n", ok ? "PASS" : "FAIL");
+}

@@ -3,6 +3,7 @@
 #include <ArduinoJson.h>
 #include <ESP32-HUB75-MatrixPanel-I2S-DMA.h>
 #include "aircraft_strobe.h"
+#include "radar_sweep.h"
 #include "provisioning_mode.h"
 #include <atomic>
 #include <HTTPClient.h>
@@ -1142,15 +1143,11 @@ float easeInOut(float progress);
 // incoming layer only behind the clockwise radar arm.
 enum class BrandSweepLayer : uint8_t { None, Outgoing, Incoming };
 BrandSweepLayer brandSweepLayer = BrandSweepLayer::None;
-float brandSweepProgress = 0.0f;
+RadarSweep brandSweep;
 
 bool brandSweepPaintsPixel(int16_t x, int16_t y) {
   if (brandSweepLayer == BrandSweepLayer::None) return true;
-  const float dx = static_cast<float>(x - 16);
-  const float dy = static_cast<float>(y - 19);
-  float angle = atan2f(dx, -dy);  // 0 = top; positive turns clockwise.
-  if (angle < 0.0f) angle += 2.0f * PI;
-  const bool swept = angle <= brandSweepProgress * 2.0f * PI;
+  const bool swept = brandSweep.revealed(x - 16, y - 19);
   return brandSweepLayer == BrandSweepLayer::Incoming ? swept : !swept;
 }
 
@@ -1252,7 +1249,7 @@ void drawBrandRadarSweep(const Route& outgoing, const Route& incoming, unsigned 
   float rayOpacity = 1.0f;
   const bool revealing = turns >= 0.0f && turns <= 1.0f;
   if (revealing) {
-    brandSweepProgress = turns;
+    brandSweep = RadarSweep(turns);
     brandSweepLayer = BrandSweepLayer::Outgoing;
     drawOperatorLogo(outgoing, 1, 3);
     brandSweepLayer = BrandSweepLayer::Incoming;
@@ -1353,13 +1350,14 @@ void drawRouteProgressForRoute(const Route& route, float progress, float opacity
                     route.estimatedArrivalEpoch > 0 && now >= route.estimatedArrivalEpoch);
 }
 
-void drawRouteChrome(const Route& route, float progressOverride = -2.0f, float progressOpacity = 1.0f) {
+void drawRouteChrome(const Route& route, float progressOverride = -2.0f, float progressOpacity = 1.0f,
+                    bool paintBadge = true) {
   uint8_t red, green, blue;
   operatorBrandRgb(route, red, green, blue);
   matrix.fillRect(0, 0, matrix.width(), 2, visibleColor(red, green, blue));
   matrix.drawPixel(0, 0, visibleColor(red / 10, green / 10, blue / 10));
   matrix.drawPixel(matrix.width() - 1, 0, visibleColor(red / 10, green / 10, blue / 10));
-  matrix.fillRect(0, 3, 33, 33, matrix.color565(0, 0, 0));
+  if (paintBadge) matrix.fillRect(0, 3, 33, 33, matrix.color565(0, 0, 0));
   // Aircraft source art is exactly 33×33. It deliberately occupies x=95…127,
   // borrowing the outer display-edge gutter so its sharp nose, tail, and wing
   // endpoints remain pixel-for-pixel intact.
@@ -1372,7 +1370,7 @@ void drawRouteChrome(const Route& route, float progressOverride = -2.0f, float p
   // telemetry column. Clear it on every card paint so incremental drawing
   // can never leave a coloured pixel between those two regions.
   matrix.fillRect(94, 2, 1, matrix.height() - 3, matrix.color565(0, 0, 0));
-  drawOperatorLogo(route, 1, 3);
+  if (paintBadge) drawOperatorLogo(route, 1, 3);
   drawAircraftPanelSprite(route.aircraftType, 95, 3, matrix.color565(64, 64, 64));
   drawRouteProgressForRoute(route, progressOverride > -1.5f ? progressOverride : route.flightProgressPercent,
                            progressOpacity);
@@ -2737,7 +2735,9 @@ void updateLetterTransition() {
   }
   if (elapsed >= kLetterEnterStartMillis && !letterTransitionChromeSwapped) {
     const RouteProgressFrame progress = animatedRouteProgress();
-    drawRouteChrome(routes[letterTransitionRouteIndex], progress.percent, progress.opacity);
+    // The sweep owns the badge for the whole handoff. Painting it here
+    // would erase and immediately repaint the same 33x33 area twice.
+    drawRouteChrome(routes[letterTransitionRouteIndex], progress.percent, progress.opacity, false);
     letterTransitionChromeSwapped = true;
   }
   clearTransitionTextAreas();
@@ -4156,7 +4156,7 @@ void setup() {
   if (!hasCommittedMatter) {
     Serial.println("TIMING starting local comparison");
     runTimingSample("baseline");
-    if (startMatter(false)) runTimingSample("matter");
+    if (startMatter(false)) { runTimingSample("matter"); checkLightCommands(); }
     else Serial.println("TIMING operational Matter startup failed");
   } else Serial.println("TIMING skipped: board already enrolled");
   for (;;) delay(1000);

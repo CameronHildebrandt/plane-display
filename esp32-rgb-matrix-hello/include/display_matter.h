@@ -12,4 +12,7 @@ bool controllerConnected();
 void setQuiet(bool quiet);
 bool takeLight(bool& on, uint8_t& physicalBrightness);
 void requestFullBrightness();
+#ifdef LED_PLANE_TIMING_BENCH
+bool exerciseLight(bool on, uint8_t level);
+#endif
 }
