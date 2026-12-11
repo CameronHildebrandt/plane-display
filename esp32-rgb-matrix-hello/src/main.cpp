@@ -3,29 +3,30 @@
 #include <ArduinoJson.h>
 #include <ESP32-HUB75-MatrixPanel-I2S-DMA.h>
 #include "aircraft_strobe.h"
+#include "radar_sweep.h"
+#include "provisioning_mode.h"
+#include <atomic>
 #include <HTTPClient.h>
 #include <Preferences.h>
 #include <qrcode.h>
 #include <Update.h>
 #include <WebServer.h>
 #include <WiFiClientSecure.h>
-#include <Wire.h>
-#include <Adafruit_SHTC3.h>
-#include <Adafruit_Sensor.h>
 #include <esp_system.h>
 #include <esp_heap_caps.h>
 #include <esp_wifi.h>
 #include <mbedtls/sha256.h>
 #include <time.h>
 #include <WiFiManager.h>
-#include <Matter.h>
+#include "display_matter.h"
+#include "matter_display_rules.h"
 #include "airport_cities.h"
 #include "aircraft_sprites.h"
 #include "aircraft_type_sprites.h"
 #include "brand_resolver.h"
 #include "unknown_brand_globe_32.h"
 
-#if __has_include("local_secrets.h")
+#if !LED_PLANE_ENABLE_MATTER && __has_include("local_secrets.h")
 #include "local_secrets.h"
 #endif
 
@@ -62,11 +63,6 @@ constexpr uint16_t kPanelWidth = 64;
 constexpr uint16_t kPanelHeight = 64;
 constexpr uint8_t kPanelChain = 2;
 constexpr uint8_t kBootButtonPin = 0;
-// These pins and the SHTC3 are built into the Waveshare ESP32-S3-RGB-Matrix
-// board; they are not an optional external add-on.
-constexpr uint8_t kSensorSdaPin = 47;
-constexpr uint8_t kSensorSclPin = 48;
-constexpr unsigned long kEnvironmentalRefreshMillis = 5000;
 constexpr size_t kMaxFirmwareImageBytes = 10UL * 1024UL * 1024UL;
 constexpr uint8_t kMaxRoutableFlights = 20;
 constexpr unsigned long kFlightRotationMillis = 20000;
@@ -92,7 +88,7 @@ constexpr unsigned long kBootChevronMillis = 2000;
 constexpr unsigned long kBootChevronStaggerMillis = 1000;
 constexpr unsigned long kBootExitChevronMillis = 2000;
 constexpr unsigned long kBootRouteRollInMillis = 900;
-constexpr unsigned long kWifiOfflinePortalMillis = 60UL * 1000UL;
+constexpr unsigned long kOfflineBootHoldMillis = 8000;
 constexpr char kDeviceHostname[] = "led-plane";
 
 // WiFiManager owns the captive-portal routes, but its small injection points
@@ -140,12 +136,22 @@ WebServer updateServer(80);
 WiFiManager manualSetupWifiManager;
 bool shouldRestart = false;
 char setupAccessPoint[32] = "Plane Display ----";
-unsigned long wifiOfflineSinceMillis = 0;
+unsigned long flightPageStartedAt = 0;
 bool networkSetupPortalActive = false;
-// Matter and the legacy captive portal both reserve substantial Wi-Fi memory.
-// On this no-PSRAM board, switching them live can starve the panel task. Keep
-// each commissioning method in its own small boot mode instead.
+// AP/portal and BLE commissioning run in mutually exclusive boot modes.
 bool bootIntoWifiSetupPortal = false;
+bool bootIntoMatterPairingScreen = false;
+bool hasCommittedWifi = false;
+bool hasCommittedMatter = false;
+bool setupConfirmed = false;
+DisplayMatter::SetupStatus shownSetupStatus = DisplayMatter::SetupStatus::Unavailable;
+RTC_NOINIT_ATTR uint32_t pairingOnce;
+RTC_NOINIT_ATTR uint32_t matterStartupMarker;
+constexpr uint32_t kStartingMatter = 0x4d535452;
+bool suppressMatterThisBoot = false;
+constexpr uint32_t kPairingOnce = 0x50445152;
+bool setupRestartPending = false;
+unsigned long setupRestartAt = 0;
 // Matter's factory test setup code is shared by every board built from the
 // same firmware. Give each physical display a stable, private commissioning
 // identity so a home with several Plane Displays cannot pair the wrong one.
@@ -169,19 +175,10 @@ bool matterStarted = false;
 bool matterDisplayEnabled = true;
 uint8_t matterBrightness = 255;
 bool localUpdaterEnabled = false;
-volatile bool matterStateChangePending = false;
-volatile bool matterRequestedEnabled = true;
-volatile uint8_t matterRequestedBrightness = 255;
 String matterOnboardingPayload;
-MatterDimmableLight matterDisplayLight;
-MatterTemperatureSensor matterTemperature;
-MatterHumiditySensor matterHumidity;
-Adafruit_SHTC3 environmentalSensor;
-bool environmentalSensorReady = false;
-unsigned long nextEnvironmentalRefreshMillis = 0;
+bool panelReady = false;
 
 void startManualNetworkSetupPortal();
-void stopManualNetworkSetupPortal();
 
 struct FirmwareRelease {
   uint32_t version = 0;
@@ -209,7 +206,7 @@ bool showingFlightPage() {
 // configuration page but will wait forever without requesting its QR code.
 bool networkIsAvailable() {
   return WiFi.status() == WL_CONNECTED ||
-         (matterStarted && Matter.isWiFiConnected());
+         (matterStarted && DisplayMatter::wifiConnected());
 }
 bool pairingQrLoadingPainted = false;
 int pairingQrRequestStatus = 0;
@@ -228,8 +225,7 @@ volatile bool deviceConfigFetchInProgress = false;
 volatile bool deviceConfigFetchFinished = false;
 volatile int deviceConfigFetchStatus = 0;
 char deviceConfigFetchedName[49] = {};
-bool bootButtonWasPressed = false;
-unsigned long lastBootButtonPressMillis = 0;
+provisioning::ShortPress bootButton;
 unsigned long nextFlightRotationMillis = 0;
 unsigned long nextRouteAnimationMillis = 0;
 unsigned long nextAircraftAnimationMillis = 0;
@@ -250,7 +246,9 @@ bool rotationPipTransitionActive = false;
 uint8_t rotationPipFrom = 0;
 uint8_t rotationPipTo = 0;
 unsigned long rotationPipTransitionStartMillis = 0;
-unsigned long nextTransitionFrameMillis = 0;
+uint32_t nextTransitionFrameUs = 0;
+uint32_t lastTransitionFrameUs = 0;
+struct { unsigned long frames, missed, maxGap, maxDraw; } frameStats{};
 unsigned long nextNoPlanesAnimationMillis = 0;
 unsigned long nextNoPlanesStrobeMillis = 0;
 unsigned long lastDisplayMaintenanceWipeMillis = 0;
@@ -303,9 +301,20 @@ bool displayAnimationInProgress() {
 }
 
 bool transitionFrameIsDue() {
-  const unsigned long now = millis();
-  if (nextTransitionFrameMillis != 0 && now < nextTransitionFrameMillis) return false;
-  nextTransitionFrameMillis = now + kTransitionFrameMillis;
+  constexpr uint32_t period = 1000000UL / 30;
+  const uint32_t now = micros();
+  if (nextTransitionFrameUs) {
+    const int32_t late = static_cast<int32_t>(now - nextTransitionFrameUs);
+    if (late < 0) return false;
+    const uint32_t skipped = static_cast<uint32_t>(late) / period;
+    frameStats.missed += skipped;
+    frameStats.maxGap = max<unsigned long>(frameStats.maxGap, now - lastTransitionFrameUs);
+    nextTransitionFrameUs += (skipped + 1) * period;
+  } else {
+    nextTransitionFrameUs = now + period;
+  }
+  ++frameStats.frames;
+  lastTransitionFrameUs = now;
   return true;
 }
 
@@ -332,8 +341,10 @@ struct Route {
 };
 
 Route routes[kMaxRoutableFlights];
-Route refreshedRoutes[kMaxRoutableFlights];
-Route mergedRoutes[kMaxRoutableFlights];
+// Reconciliation runs only on a completed fetch. Keep just the actively
+// rendered queue in internal RAM.
+Route* refreshedRoutes = nullptr;
+Route* mergedRoutes = nullptr;
 uint8_t routeCount = 0;
 uint8_t routeIndex = 0;
 
@@ -1134,15 +1145,11 @@ float easeInOut(float progress);
 // incoming layer only behind the clockwise radar arm.
 enum class BrandSweepLayer : uint8_t { None, Outgoing, Incoming };
 BrandSweepLayer brandSweepLayer = BrandSweepLayer::None;
-float brandSweepProgress = 0.0f;
+RadarSweep brandSweep;
 
 bool brandSweepPaintsPixel(int16_t x, int16_t y) {
   if (brandSweepLayer == BrandSweepLayer::None) return true;
-  const float dx = static_cast<float>(x - 16);
-  const float dy = static_cast<float>(y - 19);
-  float angle = atan2f(dx, -dy);  // 0 = top; positive turns clockwise.
-  if (angle < 0.0f) angle += 2.0f * PI;
-  const bool swept = angle <= brandSweepProgress * 2.0f * PI;
+  const bool swept = brandSweep.revealed(x - 16, y - 19);
   return brandSweepLayer == BrandSweepLayer::Incoming ? swept : !swept;
 }
 
@@ -1222,9 +1229,10 @@ void drawBrandRadarRay(float angle, uint16_t color) {
   if (color == matrix.color565(0, 0, 0)) return;
   constexpr int16_t centerX = 16;
   constexpr int16_t centerY = 19;
+  const float sx = sinf(angle), cy = cosf(angle);
   for (uint8_t radius = 0; radius <= 23; ++radius) {
-    const int16_t x = centerX + static_cast<int16_t>(roundf(sinf(angle) * radius));
-    const int16_t y = centerY - static_cast<int16_t>(roundf(cosf(angle) * radius));
+    const int16_t x = centerX + static_cast<int16_t>(roundf(sx * radius));
+    const int16_t y = centerY - static_cast<int16_t>(roundf(cy * radius));
     if (x >= 0 && x < 33 && y >= 3 && y < 36) matrix.drawPixel(x, y, color);
   }
 }
@@ -1243,7 +1251,7 @@ void drawBrandRadarSweep(const Route& outgoing, const Route& incoming, unsigned 
   float rayOpacity = 1.0f;
   const bool revealing = turns >= 0.0f && turns <= 1.0f;
   if (revealing) {
-    brandSweepProgress = turns;
+    brandSweep = RadarSweep(turns);
     brandSweepLayer = BrandSweepLayer::Outgoing;
     drawOperatorLogo(outgoing, 1, 3);
     brandSweepLayer = BrandSweepLayer::Incoming;
@@ -1344,13 +1352,14 @@ void drawRouteProgressForRoute(const Route& route, float progress, float opacity
                     route.estimatedArrivalEpoch > 0 && now >= route.estimatedArrivalEpoch);
 }
 
-void drawRouteChrome(const Route& route, float progressOverride = -2.0f, float progressOpacity = 1.0f) {
+void drawRouteChrome(const Route& route, float progressOverride = -2.0f, float progressOpacity = 1.0f,
+                    bool paintBadge = true) {
   uint8_t red, green, blue;
   operatorBrandRgb(route, red, green, blue);
   matrix.fillRect(0, 0, matrix.width(), 2, visibleColor(red, green, blue));
   matrix.drawPixel(0, 0, visibleColor(red / 10, green / 10, blue / 10));
   matrix.drawPixel(matrix.width() - 1, 0, visibleColor(red / 10, green / 10, blue / 10));
-  matrix.fillRect(0, 3, 33, 33, matrix.color565(0, 0, 0));
+  if (paintBadge) matrix.fillRect(0, 3, 33, 33, matrix.color565(0, 0, 0));
   // Aircraft source art is exactly 33×33. It deliberately occupies x=95…127,
   // borrowing the outer display-edge gutter so its sharp nose, tail, and wing
   // endpoints remain pixel-for-pixel intact.
@@ -1363,7 +1372,7 @@ void drawRouteChrome(const Route& route, float progressOverride = -2.0f, float p
   // telemetry column. Clear it on every card paint so incremental drawing
   // can never leave a coloured pixel between those two regions.
   matrix.fillRect(94, 2, 1, matrix.height() - 3, matrix.color565(0, 0, 0));
-  drawOperatorLogo(route, 1, 3);
+  if (paintBadge) drawOperatorLogo(route, 1, 3);
   drawAircraftPanelSprite(route.aircraftType, 95, 3, matrix.color565(64, 64, 64));
   drawRouteProgressForRoute(route, progressOverride > -1.5f ? progressOverride : route.flightProgressPercent,
                            progressOpacity);
@@ -1583,8 +1592,15 @@ void drawRotationIndicator() {
 
 const char* airportCity(const char* code) {
   if (strcmp(code, "???") == 0) return "???";
-  for (size_t index = 0; index < kAirportCityCount; ++index) {
-    if (strcmp(code, kAirportCities[index].code) == 0) return kAirportCities[index].city;
+  // Called for both labels on every falling-letter frame. The generated
+  // table is sorted by IATA code, including airports near the end (e.g. YYZ).
+  size_t lo = 0, hi = kAirportCityCount;
+  while (lo < hi) {
+    const size_t mid = lo + (hi - lo) / 2;
+    const int cmp = strcmp(code, kAirportCities[mid].code);
+    if (cmp == 0) return kAirportCities[mid].city;
+    if (cmp < 0) hi = mid;
+    else lo = mid + 1;
   }
   return "???";
 }
@@ -2721,7 +2737,9 @@ void updateLetterTransition() {
   }
   if (elapsed >= kLetterEnterStartMillis && !letterTransitionChromeSwapped) {
     const RouteProgressFrame progress = animatedRouteProgress();
-    drawRouteChrome(routes[letterTransitionRouteIndex], progress.percent, progress.opacity);
+    // The sweep owns the badge for the whole handoff. Painting it here
+    // would erase and immediately repaint the same 33x33 area twice.
+    drawRouteChrome(routes[letterTransitionRouteIndex], progress.percent, progress.opacity, false);
     letterTransitionChromeSwapped = true;
   }
   clearTransitionTextAreas();
@@ -2825,15 +2843,15 @@ void addDisplayDiagnostics(HTTPClient& request) {
   JsonDocument diagnostics;
   const bool connected = networkIsAvailable();
   // The SSID is consulted only on the device; only the boolean is sent.
-  diagnostics["isWifiSetup"] = WiFi.SSID().length() > 0;
+  diagnostics["isWifiSetup"] = hasCommittedWifi;
   diagnostics["buildLabel"] = LED_PLANE_BUILD_LABEL;
   diagnostics["firmwareSource"] = firmwareInstallSource;
   diagnostics["appliedDeploymentId"] = appliedDeploymentId;
   diagnostics["isWifiConnected"] = connected;
   diagnostics["isMatterEnabled"] = kMatterRuntimeEnabled;
   if (matterStarted) {
-    diagnostics["isMatterSetup"] = Matter.isDeviceCommissioned();
-    diagnostics["isMatterConnected"] = Matter.isDeviceConnected();
+    diagnostics["isMatterSetup"] = DisplayMatter::commissioned();
+    diagnostics["isMatterConnected"] = DisplayMatter::controllerConnected();
   }
   diagnostics["displayOn"] = matterDisplayEnabled;
   diagnostics["showingNoPlanes"] = showingNoPlanes;
@@ -3042,15 +3060,21 @@ void drawPairingQrLabels() {
   const char* thirdInstruction = "display";
   drawCityText(firstInstruction, 32 - cityTextWidth(firstInstruction) / 2, 34, 0, 64, dimWhite);
   drawCityText(secondInstruction, 32 - cityTextWidth(secondInstruction) / 2, 42, 0, 64, dimWhite);
-  drawCityText(thirdInstruction, 32 - cityTextWidth(thirdInstruction) / 2, 50, 0, 64, dimWhite);
+  drawCityText(thirdInstruction, 32 - cityTextWidth(thirdInstruction) / 2, 49, 0, 64, dimWhite);
+  if (kMatterRuntimeEnabled && hasCommittedWifi) {
+    const char* hint = "Hold: Matter";
+    drawCityText(hint, 32 - cityTextWidth(hint) / 2, 57, 0, 64, dimWhite);
+  }
 }
 
 void drawMatterQrLabels() {
   const uint16_t white = matrix.color565(255, 255, 255);
   const uint16_t dimWhite = matrix.color565(135, 135, 135);
-  drawMinecraftBoldTextCentered("Matter", 32, 22, white);
-  drawCityText("Scan to add", 32 - cityTextWidth("Scan to add") / 2, 38, 0, 64, dimWhite);
-  drawCityText("to Home Assistant", 32 - cityTextWidth("to Home Assistant") / 2, 46, 0, 64, dimWhite);
+  drawMinecraftBoldTextCentered("Matter", 32, 15, white);
+  for (const auto& line : {std::make_pair("Scan to add", 30), std::make_pair("to Home", 38),
+                           std::make_pair("Assistant", 46)}) {
+    drawCityText(line.first, 32 - cityTextWidth(line.first) / 2, line.second, 0, 64, dimWhite);
+  }
 }
 
 String matterPayloadFromOnboardingUrl(const String& onboardingUrl) {
@@ -3081,28 +3105,38 @@ String matterPayloadFromOnboardingUrl(const String& onboardingUrl) {
 }
 
 void drawMatterQr() {
-  constexpr uint8_t kQrVersion = 2;
+  // Use the same white modules on black as the Wi-Fi and Configure codes.
+  // Centering keeps more than four blank modules on each side.
+  constexpr uint8_t kQrVersion = 5;
   uint8_t qrBuffer[qrcode_getBufferSize(kQrVersion)];
   QRCode qr;
   const uint16_t black = matrix.color565(0, 0, 0);
   const uint16_t white = matrix.color565(255, 255, 255);
+  showingNoPlanes = false;
   clearMatrixForScene(black);
   drawMatterQrLabels();
-  if (matterOnboardingPayload.isEmpty()) {
-    drawCityText("Starting", 32 - cityTextWidth("Starting") / 2, 54, 0, 64, white);
+  if (!matterOnboardingPayload.startsWith("MT:") || matterOnboardingPayload.length() > 106 ||
+      qrcode_initText(&qr, qrBuffer, kQrVersion, ECC_LOW, matterOnboardingPayload.c_str()) != 0) {
+    const char* status = matterStarted ? "Use Wi-Fi" : "Press BOOT";
+    drawCityText(status, 96 - cityTextWidth(status) / 2, 28, 64, 128, white);
     return;
   }
-  qrcode_initText(&qr, qrBuffer, kQrVersion, ECC_LOW, matterOnboardingPayload.c_str());
-  // Reserve the right 64px half for Matter commissioning, matching the other
-  // QR views. Centre the native module grid vertically and within that half so
-  // it can never paint over the instruction text at left.
-  const int16_t left = (matrix.width() / 2) + ((matrix.width() / 2) - qr.size) / 2;
+  Serial.printf("Matter QR rendered: %u modules, quiet zone 4.\n", qr.size);
+  const int16_t left = matrix.width() / 2 + (matrix.width() / 2 - qr.size) / 2;
   const int16_t top = (matrix.height() - qr.size) / 2;
   for (uint8_t y = 0; y < qr.size; ++y) {
     for (uint8_t x = 0; x < qr.size; ++x) {
       if (qrcode_getModule(&qr, x, y)) matrix.drawPixel(left + x, top + y, white);
     }
   }
+}
+
+void drawMatterStatus(const char* title, const char* first, const char* second) {
+  const auto white = matrix.color565(255, 255, 255);
+  clearMatrixForScene(matrix.color565(0, 0, 0));
+  drawMinecraftBoldTextCentered(title, 64, 14, white);
+  drawCityText(first, 64 - cityTextWidth(first) / 2, 34, 0, 128, white);
+  drawCityText(second, 64 - cityTextWidth(second) / 2, 45, 0, 128, white);
 }
 
 void drawPairingQr(const String& url) {
@@ -3491,7 +3525,7 @@ void processFetchedFlightResponse() {
     // A transport failure must not make the display wait out the whole normal
     // minute. Reconnect the station after repeated connection-level errors,
     // then retry soon; ordinary successful polls remain one minute apart.
-    if (flightFetchStatus < 0 && consecutiveFlightFetchFailures >= 2) {
+    if (!matterStarted && flightFetchStatus < 0 && consecutiveFlightFetchFailures == 2) {
       Serial.println("Refreshing Wi-Fi after repeated flight transport failures.");
       WiFi.disconnect(false, false);
       WiFi.reconnect();
@@ -3528,7 +3562,7 @@ void processFetchedFlightResponse() {
   lastFlightDataStale = payload["stale"] | false;
   consecutiveFlightFetchFailures = 0;
   ++appliedFlightRefreshes;
-  memset(refreshedRoutes, 0, sizeof(refreshedRoutes));
+  memset(refreshedRoutes, 0, sizeof(Route) * kMaxRoutableFlights);
 
   uint8_t newRouteCount = 0;
   bool hasSpecialFlight = false;
@@ -3646,7 +3680,7 @@ void fetchFlightsTask(void*) {
 }
 
 bool fetchAndDrawFirstFlight() {
-  if (!flightFetchResponse || !matterDisplayEnabled || strlen(LED_PLANE_BACKEND_URL) == 0 || strlen(activeDeviceKey()) == 0 ||
+  if (!flightFetchResponse || !refreshedRoutes || !mergedRoutes || !matterDisplayEnabled || strlen(LED_PLANE_BACKEND_URL) == 0 || strlen(activeDeviceKey()) == 0 ||
       !networkIsAvailable() || flightFetchInProgress || flightFetchFinished) {
     return false;
   }
@@ -3664,190 +3698,100 @@ bool fetchAndDrawFirstFlight() {
   return true;
 }
 
-bool applyMatterDisplayState(bool enabled, uint8_t brightness) {
-  matterDisplayEnabled = enabled;
+void applyMatterDisplayState(bool enabled, uint8_t brightness) {
+  const bool visible = enabled && brightness != 0;
+  const bool previous = matterDisplayEnabled;
+  if (visible != previous || (visible && brightness != matterBrightness)) {
+    matrix.setBrightness8(visible ? brightness : 0);
+  }
+  matterDisplayEnabled = visible;
   matterBrightness = brightness;
-  matrix.setBrightness8(brightness);
-
-  Preferences preferences;
-  preferences.begin("led-plane", false);
-  preferences.putBool("matter-on", enabled);
-  preferences.putUChar("matter-bright", brightness);
-  preferences.end();
-
-  if (!enabled) {
-    clearMatrixForScene(matrix.color565(0, 0, 0));
-    return true;
-  }
-
-  if (activePage == DisplayPage::ConfigureQr) {
-    fetchAndDrawPairingQr();
-  } else if (activePage == DisplayPage::MatterQr) {
-    drawMatterQr();
-  } else if (routeCount > 0) {
-    drawCurrentRoute();
-  } else {
-    drawNoPlanes();
-  }
-  nextFlightPollMillis = millis();
-  return true;
+  // DMA keeps the scene intact while blanked. No flash write, full-screen
+  // redraw or fresh flight request for an ordinary slider adjustment.
+  if (visible && !previous) nextFlightPollMillis = millis();
 }
 
-void initializeEnvironmentalSensor() {
-  Wire.begin(kSensorSdaPin, kSensorSclPin);
-  environmentalSensorReady = environmentalSensor.begin(&Wire);
-  if (environmentalSensorReady) {
-    Serial.println("Onboard SHTC3 temperature/humidity sensor ready.");
-  } else {
-    Serial.println("Onboard SHTC3 not found; Matter sensors will await a retry.");
-  }
+bool startMatter(bool pairing) {
+  if (suppressMatterThisBoot) return false;
+  matterStartupMarker = kStartingMatter;
+  matterStarted = DisplayMatter::begin(pairing, bootDisplayName, matterSerialNumber,
+                                      matterSetupPasscode, matterSetupDiscriminator);
+  matterStartupMarker = 0;
+  Serial.printf("Matter startup %s; internal free=%u largest=%u.\n", matterStarted ? "ready" : "unavailable",
+                heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+                heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+  if (matterStarted && pairing)
+    matterOnboardingPayload = matterPayloadFromOnboardingUrl(DisplayMatter::onboardingUrl());
+  return matterStarted;
 }
 
-void refreshEnvironmentalMeasurements() {
-  if (!environmentalSensorReady) {
-    environmentalSensorReady = environmentalSensor.begin(&Wire);
-    return;
+void requestMatterSetup() {
+  if (!hasCommittedMatter) {
+    // Preserve a Wi-Fi-only board's pending setup if pairing is interrupted.
+    Preferences prefs;
+    if (!prefs.begin("led-plane", false) || !prefs.putBool("matter-pairing", true)) return;
   }
-  sensors_event_t humidityEvent;
-  sensors_event_t temperatureEvent;
-  if (!environmentalSensor.getEvent(&humidityEvent, &temperatureEvent)) {
-    environmentalSensorReady = false;
-    Serial.println("SHTC3 read failed; will retry.");
-    return;
-  }
-  matterTemperature.setTemperature(temperatureEvent.temperature);
-  matterHumidity.setHumidity(humidityEvent.relative_humidity);
+  // An already-paired display opens a fresh window only on a physical request.
+  pairingOnce = kPairingOnce;
+  setupRestartPending = true;
+  setupRestartAt = millis();
 }
 
-void startMatter() {
-  Matter.setVendorName("identi.fly");
-  Matter.setProductName("Plane Display");
-  Matter.setDeviceName(bootDisplayName);
-  Matter.setSerialNumber(matterSerialNumber);
-  Matter.setHardwareVersion(1);
-  Matter.setHardwareVersionString("ESP32-S3 RGB Matrix");
-  const bool networkSelected = Matter.selectNetwork(MATTER_NETWORK_WIFI);
-  const bool passcodeSet = Matter.setSetupPasscode(matterSetupPasscode);
-  const bool discriminatorSet = Matter.setSetupDiscriminator(matterSetupDiscriminator);
-  Serial.printf("Matter identity: %s / %s, Wi-Fi=%s, passcode=%s, discriminator=%s\n",
-                matterSerialNumber, bootDisplayName, networkSelected ? "ready" : "FAILED",
-                passcodeSet ? "ready" : "FAILED", discriminatorSet ? "ready" : "FAILED");
-
-  const bool lightStarted = matterDisplayLight.begin(matterDisplayEnabled, matterBrightness);
-  // These two endpoint types map directly to Home Assistant's Matter
-  // temperature and humidity entities. They are updated from the board's
-  // onboard SHTC3 every five seconds after Matter has started.
-  const bool temperatureStarted = matterTemperature.begin(0.0);
-  const bool humidityStarted = matterHumidity.begin(0.0);
-  Serial.printf("Matter endpoints: display=%s, temperature=%s, humidity=%s\n",
-                lightStarted ? "ready" : "FAILED", temperatureStarted ? "ready" : "FAILED",
-                humidityStarted ? "ready" : "FAILED");
-  matterDisplayLight.onChange([](bool enabled, uint8_t brightness) {
-    // Matter invokes this from its own task. The HUB75 framebuffer and NVS are
-    // owned by loop(), so defer physical work until the next display frame.
-    matterRequestedEnabled = enabled;
-    matterRequestedBrightness = brightness;
-    matterStateChangePending = true;
-    return true;
-  });
-  Matter.begin();
-  matterStarted = true;
-  // The physical display always wakes visibly. Home Assistant may dim or turn
-  // it off afterwards, but a stale LevelControl value must never make a fresh
-  // boot look like a failed panel.
-  matterDisplayEnabled = true;
-  matterBrightness = MatterDimmableLight::MAX_BRIGHTNESS;
-  matterDisplayLight.setOnOff(true);
-  matterDisplayLight.setBrightness(MatterDimmableLight::MAX_BRIGHTNESS);
-  refreshEnvironmentalMeasurements();
-  nextEnvironmentalRefreshMillis = millis() + kEnvironmentalRefreshMillis;
-  matterOnboardingPayload = matterPayloadFromOnboardingUrl(Matter.getOnboardingQRCodeUrl());
-  Serial.printf("Matter QR payload: %s\n", matterOnboardingPayload.c_str());
+bool leaveMatterSetup() {
+  Preferences prefs;
+  return prefs.begin("led-plane", false) &&
+         (!prefs.isKey("matter-pairing") || prefs.remove("matter-pairing"));
 }
 
 void handleBootButton() {
-  // On the Waveshare board the BOOT button is GPIO 0 and reads LOW when held.
-  const bool pressed = digitalRead(kBootButtonPin) == LOW;
-  if (pressed && !bootButtonWasPressed && millis() - lastBootButtonPressMillis > 300) {
-    lastBootButtonPressMillis = millis();
-    // BOOT doubles as a physical recovery control. It must always wake a
-    // Matter-disabled panel at full brightness before changing pages, so a
-    // user can recover the display without Home Assistant or a phone nearby.
-    if (!bootIntoWifiSetupPortal &&
-        (!matterDisplayEnabled || matterBrightness != MatterDimmableLight::MAX_BRIGHTNESS)) {
-      matterDisplayLight.setBrightness(MatterDimmableLight::MAX_BRIGHTNESS);
-      matterDisplayLight.setOnOff(true);
-      applyMatterDisplayState(true, MatterDimmableLight::MAX_BRIGHTNESS);
-      Serial.println("BOOT button restored display power and full brightness.");
-    }
-    // Matter owns Wi-Fi provisioning. Its station state can become usable
-    // before Arduino's WiFi wrapper catches up, and a commissioned display is
-    // never an offline setup device even during that short transition.
-    const bool online = WiFi.status() == WL_CONNECTED ||
-                        (matterStarted && (Matter.isWiFiConnected() || Matter.isDeviceCommissioned()));
-    // The button is deliberately a two-page navigator. Connected displays
-    // switch only between the useful flight and configuration pages; an
-    // uncommissioned/offline display switches only between its two ways to
-    // gain a network: Matter and the familiar local Wi-Fi setup portal.
-    if (online) {
-      activePage = activePage == DisplayPage::Flight ? DisplayPage::ConfigureQr : DisplayPage::Flight;
-    } else {
-      // A captive portal cannot coexist safely with Matter's commissioning
-      // stack on this memory-constrained S3. Switch service mode, then reboot
-      // into the requested QR page instead of trying to run both at once.
-      Preferences preferences;
-      preferences.begin("led-plane", false);
-      preferences.putBool("wifi-setup-mode", !bootIntoWifiSetupPortal);
-      preferences.end();
-      Serial.printf("BOOT button switching to %s setup QR.\n",
-                    bootIntoWifiSetupPortal ? "Matter" : "Wi-Fi");
-      delay(80);
-      ESP.restart();
+  if (setupRestartPending || !bootButton.update(digitalRead(kBootButtonPin) == LOW, millis())) return;
+  if (!matterDisplayEnabled || matterBrightness != 255) {
+    if (matterStarted) DisplayMatter::requestFullBrightness();
+    applyMatterDisplayState(true, 255);
+  }
+  if (kMatterRuntimeEnabled && hasCommittedWifi &&
+      activePage == DisplayPage::ConfigureQr && bootButton.pairingGesture()) {
+    requestMatterSetup();
+    return;
+  }
+  if (bootIntoMatterPairingScreen) {
+    const auto status = DisplayMatter::setupStatus();
+    if (status == DisplayMatter::SetupStatus::Confirmed && !setupConfirmed) return;
+    if (status == DisplayMatter::SetupStatus::Connecting && !bootButton.pairingGesture()) return;
+    if (status == DisplayMatter::SetupStatus::Closed && !bootButton.pairingGesture()) {
+      DisplayMatter::openSetupWindow();
       return;
     }
-    showingPairingQr = online && activePage == DisplayPage::ConfigureQr;
-    if (activePage == DisplayPage::MatterQr) stopManualNetworkSetupPortal();
-    // Matter's On/Off endpoint is allowed to blank the normal flight display,
-    // but it must never lock the owner out of commissioning. In particular, a
-    // persisted "off" value from a previous Matter fabric used to make the
-    // panel black and also prevented the BOOT button from ever reaching this
-    // recovery QR screen.
-    if (!matterDisplayEnabled) {
-      if (activePage == DisplayPage::MatterQr) {
-        matrix.setBrightness8(255);
-        drawMatterQr();
-      } else if (activePage == DisplayPage::NetworkSetupQr) {
-        matrix.setBrightness8(255);
-        drawNetworkOfflineScreen();
-      }
+    if (!leaveMatterSetup()) return;
+    if (hasCommittedWifi || setupConfirmed) {
+      setupRestartPending = true;
+      setupRestartAt = millis();
       return;
-    }
-    if (activePage == DisplayPage::ConfigureQr) {
-      Serial.println("Display mode: pairing QR");
-      fetchAndDrawPairingQr();
-    } else if (activePage == DisplayPage::MatterQr) {
-      Serial.println("Display mode: Matter QR");
-      pairingQrRetryPending = false;
-      drawMatterQr();
-    } else if (activePage == DisplayPage::NetworkSetupQr) {
-      Serial.println("Display mode: Wi-Fi setup QR");
-      pairingQrRetryPending = false;
-      startManualNetworkSetupPortal();
-    } else {
-      Serial.println("Display mode: flight route");
-      pairingQrRetryPending = false;
-      if (routeCount > 0) {
-        drawCurrentRoute();
-      } else {
-        drawNoPlanes();
-      }
-      nextFlightRotationMillis = millis() + kFlightRotationMillis;
-      // Settings are edited through the QR page. Pull them before refreshing
-      // routes so a changed location is visible immediately.
-      requestDeviceConfigRefresh();
     }
   }
-  bootButtonWasPressed = pressed;
+  if (bootIntoMatterPairingScreen || bootIntoWifiSetupPortal) {
+    if (!kMatterRuntimeEnabled) return;
+    Preferences preferences;
+    if (!preferences.begin("led-plane", false)) return;
+    const bool saved = preferences.putBool("wifi-setup-mode", !bootIntoWifiSetupPortal) != 0;
+    preferences.end();
+    if (saved) {
+      setupRestartPending = true;
+      setupRestartAt = millis();
+    }
+    return;
+  }
+  activePage = showingFlightPage() ? DisplayPage::ConfigureQr : DisplayPage::Flight;
+  showingPairingQr = activePage == DisplayPage::ConfigureQr;
+  if (showingPairingQr) {
+    fetchAndDrawPairingQr();
+  } else {
+    pairingQrRetryPending = false;
+    if (routeCount) drawCurrentRoute();
+    else drawNoPlanes();
+    nextFlightRotationMillis = millis() + kFlightRotationMillis;
+    requestDeviceConfigRefresh();
+  }
 }
 
 bool updateRequestIsAuthorized() {
@@ -3878,9 +3822,18 @@ void loadDisplayPreferences() {
     preferences.putString("device-key", persistedDeviceKey);
   }
   hideUnknownRoutes = preferences.getBool("hide-unknown-routes", false);
-  matterDisplayEnabled = preferences.getBool("matter-on", true);
-  matterBrightness = preferences.getUChar("matter-bright", 255);
-  bootIntoWifiSetupPortal = preferences.getBool("wifi-setup-mode", false);
+  matterDisplayEnabled = true;
+  matterBrightness = 255;
+  hasCommittedMatter = preferences.getBool("matter-enrolled", false);
+  hasCommittedWifi = hasCommittedMatter || preferences.getString("ssid", "").length() > 0;
+  const auto mode = provisioning::bootMode(kMatterRuntimeEnabled, hasCommittedWifi, hasCommittedMatter,
+                                           preferences.getBool("wifi-setup-mode", false));
+  bootIntoWifiSetupPortal = mode == provisioning::Mode::Wifi;
+  bootIntoMatterPairingScreen = mode == provisioning::Mode::Matter ||
+      (kMatterRuntimeEnabled && hasCommittedWifi &&
+       ((!hasCommittedMatter && preferences.getBool("matter-pairing", false)) ||
+        (esp_reset_reason() == ESP_RST_SW && pairingOnce == kPairingOnce)));
+  pairingOnce = 0;
   const String savedName = preferences.getString("display-name", "PLANE DISPLAY");
   strlcpy(bootDisplayName, savedName.c_str(), sizeof(bootDisplayName));
   uint32_t setupUuid = preferences.getULong("setup-uuid", 0);
@@ -3893,8 +3846,9 @@ void loadDisplayPreferences() {
   snprintf(setupAccessPoint, sizeof(setupAccessPoint), "Plane Display %04lX",
            static_cast<unsigned long>((setupUuid >> 16) & 0xFFFF));
   matterSetupPasscode = preferences.getUInt("matter-passcode", 0);
-  if (matterSetupPasscode < 10000000 || matterSetupPasscode > 99999998) {
-    matterSetupPasscode = 10000000 + (esp_random() % 89999999UL);
+  if (!DisplayMatterRules::validSetupPin(matterSetupPasscode)) {
+    do { matterSetupPasscode = 1 + (esp_random() % 99999998UL); }
+    while (!DisplayMatterRules::validSetupPin(matterSetupPasscode));
     preferences.putUInt("matter-passcode", matterSetupPasscode);
   }
   matterSetupDiscriminator = preferences.getUShort("matter-disc", 0xFFFF);
@@ -4026,18 +3980,17 @@ void enableLocalUpdater() {
   localUpdaterEnabled = true;
 }
 
-void saveWifiCredentials() {
-  wifi_config_t stationConfig = {};
-  if (esp_wifi_get_config(WIFI_IF_STA, &stationConfig) != ESP_OK ||
-      stationConfig.sta.ssid[0] == '\0') {
-    return;
-  }
-
-  Preferences preferences;
-  preferences.begin("led-plane", false);
-  preferences.putString("ssid", reinterpret_cast<const char*>(stationConfig.sta.ssid));
-  preferences.putString("pass", reinterpret_cast<const char*>(stationConfig.sta.password));
-  preferences.end();
+bool saveWifiCredentials() {
+  wifi_config_t station{};
+  if (esp_wifi_get_config(WIFI_IF_STA, &station) != ESP_OK || !station.sta.ssid[0]) return false;
+  char ssid[sizeof(station.sta.ssid) + 1] = {}, password[sizeof(station.sta.password) + 1] = {};
+  memcpy(ssid, station.sta.ssid, sizeof(station.sta.ssid));
+  memcpy(password, station.sta.password, sizeof(station.sta.password));
+  Preferences prefs;
+  if (!prefs.begin("led-plane", false)) return false;
+  const bool saved = prefs.putString("ssid", ssid) && (prefs.putString("pass", password) || !password[0]);
+  prefs.end();
+  return saved;
 }
 
 void synchronizeClock() {
@@ -4096,201 +4049,179 @@ void startManualNetworkSetupPortal() {
   drawNetworkOfflineScreen();
 }
 
-void stopManualNetworkSetupPortal() {
-  if (!networkSetupPortalActive) return;
-  manualSetupWifiManager.stopConfigPortal();
-  networkSetupPortalActive = false;
-}
-
-bool joinNetworkViaSetupPortal() {
-  WiFiManager wifiManager;
-  wifiManager.setConfigPortalBlocking(true);
-  wifiManager.setConnectTimeout(30);
-  wifiManager.setTitle("Plane Display");
-  wifiManager.setDarkMode(true);
-  wifiManager.setShowInfoErase(false);
-  wifiManager.setShowInfoUpdate(false);
-  wifiManager.setCustomHeadElement(kPortalHead);
-  wifiManager.setCustomMenuHTML(kPortalMenu);
-  // The root page intentionally has exactly two actions. The connection and
-  // information routes remain available, but router-style restart/erase/update
-  // controls are not surfaced in this consumer setup flow.
-  wifiManager.setMenu(kPortalMenuItems, 1);
-  wifiManager.setAPCallback(networkSetupPortalStarted);
-  networkSetupPortalActive = true;
-  // The callback paints before the portal is ready for a phone to join, so
-  // there is never a blank or stale flight card during configuration.
-  const bool connected = wifiManager.autoConnect(setupAccessPoint);
-  networkSetupPortalActive = false;
-  if (connected) saveWifiCredentials();
-  return connected;
-}
-
-void connectWifiAndEnableLocalUpdater() {
-  // Matter owns Wi-Fi network commissioning. On an S3 the Home Assistant
-  // companion app can send SSID/password over BLE, so never block that flow
-  // behind the older captive portal. Previously saved station credentials are
-  // still restored by the Wi-Fi driver when Matter starts.
-  if (matterStarted) {
-    if (WiFi.status() == WL_CONNECTED || Matter.isWiFiConnected()) {
-      synchronizeClock();
-      enableLocalUpdater();
+void startNetworkForBootPage() {
+  if (bootIntoWifiSetupPortal) {
+    activePage = DisplayPage::NetworkSetupQr;
+    startManualNetworkSetupPortal();
+    return;
+  }
+  if (bootIntoMatterPairingScreen) {
+    activePage = DisplayPage::MatterQr;
+    drawMatterStatus("Matter", "Opening setup", "");
+    if (startMatter(true)) {
+      DisplayMatter::openSetupWindow();
     } else {
-      Serial.println("Waiting for Matter Wi-Fi commissioning.");
+      drawMatterStatus("Setup unavailable", "Press BOOT", "for Wi-Fi or flights");
     }
     return;
   }
+  flightPageStartedAt = millis();
+  if (kMatterRuntimeEnabled && hasCommittedMatter && startMatter(false)) {
+    if (DisplayMatter::commissioned()) return;
+    // A removed fabric can leave our navigation hint stale. Clear only the
+    // hint. Preserve the device identity and any independent portal settings.
+    Preferences prefs;
+    if (prefs.begin("led-plane", false)) {
+      if (prefs.remove("matter-enrolled")) {
+        setupRestartPending = true;
+        setupRestartAt = millis() + 1000;
+      }
+      prefs.end();
+    }
+    return;
+  }
+  // A portal-only display has no fabric to service. It keeps its normal
+  // flight renderer and never pays the RAM cost of BLE or the Matter stack.
   WiFi.mode(WIFI_STA);
-  // Matrix refresh plus Wi-Fi power saving can make OTA acknowledgements late.
-  // Keep Wi-Fi awake and allow plenty of time for a local network transfer.
   WiFi.setSleep(false);
   WiFi.setHostname(kDeviceHostname);
+  WiFi.setAutoReconnect(true);
+  Preferences prefs;
+  prefs.begin("led-plane", true);
+  const String ssid = prefs.getString("ssid", "");
+  const String pass = prefs.getString("pass", "");
+  prefs.end();
+  if (!ssid.isEmpty()) WiFi.begin(ssid.c_str(), pass.c_str());
+  else WiFi.begin();
+}
 
-  Preferences preferences;
-  preferences.begin("led-plane", true);
-  const String savedSsid = preferences.getString("ssid", "");
-  const String savedPass = preferences.getString("pass", "");
-  preferences.end();
-
-  bool connected = false;
-  if (!savedSsid.isEmpty()) {
-    WiFi.begin(savedSsid.c_str(), savedPass.c_str());
-    const unsigned long reconnectDeadline = millis() + 20000;
-    while (WiFi.status() != WL_CONNECTED && millis() < reconnectDeadline) {
-      delay(250);
-    }
-    connected = WiFi.status() == WL_CONNECTED;
-  }
-
-  if (!connected) {
-    // Saved network credentials are stored in the ESP32's non-volatile memory.
-    // If reconnecting fails (including the first boot), the QR-led captive
-    // portal remains available until the owner supplies a working network.
-    if (!joinNetworkViaSetupPortal()) {
-      Serial.println("Wi-Fi setup portal closed without a connection; reopening.");
-      delay(1000);
-      ESP.restart();
-    }
-  }
-
+std::atomic<bool> clockWorkerRunning{false};
+void clockWorker(void*) {
   synchronizeClock();
-
-  // The setup helper, when needed, is out of scope before the updater uses port 80.
-  enableLocalUpdater();
-
-  Serial.printf("Wi-Fi connected. Local updater: http://%s.local (%s)\n",
-                kDeviceHostname, WiFi.localIP().toString().c_str());
+  clockWorkerRunning.store(false);
+  vTaskDelete(nullptr);
 }
 
 void monitorWifiConnectivity() {
-  // Matter owns the station connection during BLE commissioning. Its
-  // connectivity manager becomes authoritative slightly before Arduino's
-  // WiFi.status() is updated, so consult both and leave the pairing QR as
-  // soon as Matter has the network.
-  const bool wifiConnected = WiFi.status() == WL_CONNECTED ||
-                             (matterStarted && Matter.isWiFiConnected());
-  if (wifiConnected) {
-    if (networkSetupPortalActive) {
-      stopManualNetworkSetupPortal();
-      saveWifiCredentials();
-      if (bootIntoWifiSetupPortal) {
-        // Relaunch normally so Matter can receive the freshly saved network
-        // and the board can return to its flight display.
-        Preferences preferences;
-        preferences.begin("led-plane", false);
-        preferences.putBool("wifi-setup-mode", false);
-        preferences.end();
-        ESP.restart();
-        return;
+  static uint32_t nextCheck = 0;
+  const uint32_t now = millis();
+  if (int32_t(now - nextCheck) < 0) return;
+  nextCheck = now + 250;
+  if (bootIntoMatterPairingScreen || bootIntoWifiSetupPortal) {
+    if (setupRestartPending) return;
+    if (bootIntoMatterPairingScreen) {
+      const auto status = DisplayMatter::setupStatus();
+      if (status == shownSetupStatus) return;
+      switch (status) {
+        case DisplayMatter::SetupStatus::Ready: drawMatterQr(); break;
+        case DisplayMatter::SetupStatus::Connecting:
+          drawMatterStatus("Pairing", "Continue in", "Home Assistant");
+          break;
+        case DisplayMatter::SetupStatus::Confirmed: {
+          Preferences prefs;
+          if (!prefs.begin("led-plane", false) || !prefs.putBool("matter-enrolled", true)) return;
+          prefs.putBool("wifi-setup-mode", false);
+          if (prefs.isKey("matter-pairing")) prefs.remove("matter-pairing");
+          prefs.end();
+          saveWifiCredentials(); // Independent Wi-Fi fallback if CHIP is unavailable.
+          setupConfirmed = true;
+          drawMatterStatus("Paired", "Finish in Home Assistant", "BOOT for flights");
+          Serial.println("Matter pairing confirmed; waiting for BOOT.");
+          break;
+        }
+        case DisplayMatter::SetupStatus::Closed:
+          drawMatterStatus("Scan again", "Press BOOT to retry", "Hold BOOT to leave");
+          break;
+        case DisplayMatter::SetupStatus::Unavailable: break;
       }
+      shownSetupStatus = status;
+      return;
     }
-    wifiOfflineSinceMillis = 0;
-    if (matterStarted && !localUpdaterEnabled) {
-      synchronizeClock();
-      enableLocalUpdater();
-      nextFlightPollMillis = millis();
-      if (activePage == DisplayPage::MatterQr || activePage == DisplayPage::NetworkSetupQr) {
-        activePage = DisplayPage::Flight;
-        drawNoPlanes();
-      }
-    }
-    return;
-  }
-  if (wifiOfflineSinceMillis == 0) {
-    wifiOfflineSinceMillis = millis();
-    return;
-  }
-  if (networkSetupPortalActive || millis() - wifiOfflineSinceMillis < kWifiOfflinePortalMillis) return;
-
-  if (matterStarted) {
-    // Keep the Matter BLE commissioning service responsive. The Matter QR
-    // page remains available from the button; opening WiFiManager here would
-    // monopolize the radio and prevent HA from supplying fresh credentials.
-    Serial.println("Wi-Fi unavailable; waiting for Matter commissioning.");
-    wifiOfflineSinceMillis = millis();
+    if (WiFi.status() != WL_CONNECTED || !saveWifiCredentials()) return;
+    Preferences prefs;
+    if (!prefs.begin("led-plane", false)) return;
+    prefs.putBool("wifi-setup-mode", false);
+    prefs.end();
+    setupRestartAt = now + 2000;
+    setupRestartPending = true;
     return;
   }
 
-  Serial.println("Wi-Fi has been unavailable for one minute; opening setup portal.");
-  if (joinNetworkViaSetupPortal()) {
-    synchronizeClock();
-    nextFlightPollMillis = millis();
-    wifiOfflineSinceMillis = 0;
+  static bool wasOnline = false;
+  static uint32_t nextClockAttempt = 0;
+  const bool online = networkIsAvailable();
+  if (online && !wasOnline) {
+    requestDeviceConfigRefresh();
+    nextFlightPollMillis = now;
+    if (!kMatterRuntimeEnabled && !localUpdaterEnabled) enableLocalUpdater();
   }
+  if (online && time(nullptr) < 1700000000 && int32_t(now - nextClockAttempt) >= 0 &&
+      !clockWorkerRunning.exchange(true)) {
+    if (xTaskCreatePinnedToCore(clockWorker, "network-time", 4096, nullptr, 1, nullptr, 0) != pdPASS)
+      clockWorkerRunning.store(false);
+    nextClockAttempt = now + 30000;
+  }
+  if (!online && bootTransitionPending && showingFlightPage() && matterDisplayEnabled &&
+      now - flightPageStartedAt > kOfflineBootHoldMillis) showNoPlanesAfterDataFailure();
+  wasOnline = online;
 }
+
+#ifdef LED_PLANE_TIMING_BENCH
+#include "../tools/matter_render_bench.inc"
+#endif
 
 }  // namespace
 
 void setup() {
   Serial.begin(115200);
+  Serial.setTxTimeoutMs(0);
   Serial.printf("Boot reset reason: %d\n", static_cast<int>(esp_reset_reason()));
   flightFetchResponse = static_cast<char*>(heap_caps_calloc(kFlightResponseCapacity, 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
-  if (!flightFetchResponse) Serial.println("Flight response buffer unavailable in PSRAM.");
+  refreshedRoutes = static_cast<Route*>(heap_caps_calloc(kMaxRoutableFlights, sizeof(Route), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+  mergedRoutes = static_cast<Route*>(heap_caps_calloc(kMaxRoutableFlights, sizeof(Route), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+  if (!flightFetchResponse || !refreshedRoutes || !mergedRoutes) Serial.println("Flight response memory unavailable in PSRAM.");
   pinMode(kBootButtonPin, INPUT_PULLUP);
+  const auto reset = esp_reset_reason();
+  suppressMatterThisBoot = matterStartupMarker == kStartingMatter &&
+      (reset == ESP_RST_PANIC || reset == ESP_RST_TASK_WDT || reset == ESP_RST_INT_WDT || reset == ESP_RST_WDT);
+  if (!suppressMatterThisBoot) matterStartupMarker = 0;
   loadDisplayPreferences();
+  if (suppressMatterThisBoot) {
+    Serial.println("Matter startup fault on preceding boot; keeping the display available.");
+    if (bootIntoMatterPairingScreen) {
+      bootIntoMatterPairingScreen = false;
+      bootIntoWifiSetupPortal = !hasCommittedWifi;
+    }
+  }
   // A startup label makes USB test builds easy to verify on the device.
   Serial.printf("Firmware build: %s (%s)\n", LED_PLANE_BUILD_LABEL, firmwareInstallSource);
 
-  initializeEnvironmentalSensor();
-  // Matter must initialize its security and commissioning memory first. The
-  // compact four-bit HUB75 framebuffer below then fits alongside it on this
-  // no-PSRAM ESP32-S3. The captive Wi-Fi flow is intentionally a separate
-  // boot mode: running both commissioning systems at once can reset the board.
-  if (kMatterRuntimeEnabled && !bootIntoWifiSetupPortal) {
-    startMatter();
-  } else if (!kMatterRuntimeEnabled) {
-    Serial.println("Matter runtime temporarily disabled for display-performance testing.");
+  // Commissioning only needs black/white modules. Normal operation always
+  // uses the same internal DMA scanout and eight bitplanes as release 0.20.
+#ifndef LED_PLANE_TIMING_BENCH
+  if (bootIntoMatterPairingScreen) matrixConfig.setPixelColorDepthBits(2);
+#endif
+  panelReady = matrix.begin(matrixConfig);
+  if (!panelReady) {
+    Serial.println("Panel allocation failed; Matter will not start.");
+    return;
   }
-  const uint32_t heapBeforeMatrix = ESP.getFreeHeap();
-  const bool matrixReady = matrix.begin();
-  Serial.printf("HUB75 matrix initialization: %s (free heap %lu -> %lu)\n",
-                matrixReady ? "ready" : "FAILED",
-                static_cast<unsigned long>(heapBeforeMatrix),
-                static_cast<unsigned long>(ESP.getFreeHeap()));
-  if (!matrixReady) {
-    // Keep Matter reachable for recovery; the serial log gives a precise
-    // diagnosis instead of leaving a seemingly dead board unexplained.
-    Serial.println("HUB75 panel is unavailable; Matter remains active for recovery.");
-  }
-  // Keep the first panel test deliberately dim; raise only after the external
-  // 5 V panel supply is verified.
   matrix.setBrightness8(255);
+  Serial.printf("Panel ready: %u bitplanes, internal DMA, brightness 255, PSRAM %lu bytes.\n",
+                matrixConfig.getPixelColorDepthBits(), (unsigned long)ESP.getPsramSize());
   lastDisplayMaintenanceWipeMillis = millis();
   playBootAnimation();
-  if (bootIntoWifiSetupPortal) {
-    activePage = DisplayPage::NetworkSetupQr;
-    startManualNetworkSetupPortal();
-  } else {
-    connectWifiAndEnableLocalUpdater();
-  }
-  // A commissioned Matter node can be operational before Arduino's station
-  // wrapper reports WL_CONNECTED. Never put an already-paired display back on
-  // its onboarding screen merely because that mirror is briefly behind.
-  if (kMatterRuntimeEnabled && !bootIntoWifiSetupPortal && !Matter.isDeviceCommissioned() &&
-      WiFi.status() != WL_CONNECTED && !Matter.isWiFiConnected()) {
-    activePage = DisplayPage::MatterQr;
-    drawMatterQr();
-  }
+#ifdef LED_PLANE_TIMING_BENCH
+  // Do not benchmark an enrolled fabric. Saved Wi-Fi is left in place.
+  if (!hasCommittedMatter) {
+    Serial.println("TIMING starting local comparison");
+    runTimingSample("baseline");
+    if (startMatter(false)) { runTimingSample("matter"); checkLightCommands(); }
+    else Serial.println("TIMING operational Matter startup failed");
+  } else Serial.println("TIMING skipped: board already enrolled");
+  for (;;) delay(1000);
+#endif
+  startNetworkForBootPage();
   // A powered-off board may have been moved or renamed. Synchronize its tiny
   // settings payload before asking the comparatively slow flight providers.
   requestDeviceConfigRefresh();
@@ -4298,32 +4229,53 @@ void setup() {
 }
 
 void loop() {
-  // During a scene change the matrix owns the CPU/PSRAM budget. Matter keeps
-  // its fabric connection in its own task, while our optional Matter-facing
-  // work and local HTTP traffic wait for the settled card.
-  const bool animationWasActive = displayAnimationInProgress();
-  if (localUpdaterEnabled && !animationWasActive) updateServer.handleClient();
-  if (!animationWasActive) monitorWifiConnectivity();
-  if (networkSetupPortalActive) {
-    manualSetupWifiManager.process();
-    handleBootButton();
-    return;
+  if (!panelReady) { delay(20); return; }
+#if LED_PLANE_ENABLE_MATTER && !defined(LED_PLANE_TIMING_BENCH)
+  // Wired access only. The same one-shot page is available via a two-second
+  // hold on Configure. No password, network reset, or fabric removal here.
+  static uint32_t nextUsbCheck = 0;
+  if (hasCommittedWifi && !bootIntoMatterPairingScreen &&
+      !setupRestartPending && int32_t(millis() - nextUsbCheck) >= 0) {
+    nextUsbCheck = millis() + 100;
+    constexpr char command[] = "matter pair\n";
+    static size_t pos = 0;
+    for (int i = 0; i < 16 && Serial.available(); ++i) {
+      const int c = Serial.read();
+      if (c == '\r') continue;
+      pos = c == command[pos] ? pos + 1 : 0;
+      if (pos == sizeof(command) - 1) {
+        pos = 0; requestMatterSetup();
+        break;
+      }
+    }
   }
-  if (matterStateChangePending && !animationWasActive) {
-    matterStateChangePending = false;
-    applyMatterDisplayState(matterRequestedEnabled, matterRequestedBrightness);
-  }
-  if (matterStarted && !animationWasActive && millis() >= nextEnvironmentalRefreshMillis) {
-    refreshEnvironmentalMeasurements();
-    nextEnvironmentalRefreshMillis = millis() + kEnvironmentalRefreshMillis;
-  }
-  if (!matterDisplayEnabled) {
-    // Matter continues to run, but a disabled display is electrically dark and
-    // deliberately makes no backend/configuration requests.
-    handleBootButton();
-    return;
-  }
+#endif
   handleBootButton();
+  if (setupRestartPending && int32_t(millis() - setupRestartAt) >= 0 && digitalRead(kBootButtonPin) == HIGH)
+    ESP.restart();
+  const bool animationWasActive = displayAnimationInProgress();
+  // A controller can restore a stored light level during its interview.
+  // Keep the setup instructions and the confirmation visible until BOOT.
+  if (matterStarted && !bootIntoMatterPairingScreen) {
+    DisplayMatter::setQuiet(matterDisplayEnabled && (animationWasActive || flightSceneTransitionIsImminent()));
+    static uint32_t nextLightFrame = 0;
+    if (int32_t(millis() - nextLightFrame) >= 0) {
+      nextLightFrame = millis() + kTransitionFrameMillis;
+      bool on;
+      uint8_t level;
+      if (DisplayMatter::takeLight(on, level)) applyMatterDisplayState(on, level);
+    }
+  }
+#ifndef LED_PLANE_TIMING_BENCH
+  if (!animationWasActive || !matterDisplayEnabled) monitorWifiConnectivity();
+#endif
+  if (bootIntoWifiSetupPortal || bootIntoMatterPairingScreen) {
+    if (networkSetupPortalActive) manualSetupWifiManager.process();
+    delay(5);
+    return;
+  }
+  if (localUpdaterEnabled && !animationWasActive) updateServer.handleClient();
+  if (!matterDisplayEnabled) { delay(2); return; }
   if (!animationWasActive) {
     updatePairingQrRequest();
     processDeviceConfigResponse();
@@ -4331,11 +4283,10 @@ void loop() {
   }
   if (flightFetchInProgress && flightFetchStartedMillis != 0 &&
       millis() - flightFetchStartedMillis > kFlightFetchWatchdogMillis) {
-    // Restarting is safer than force-deleting a task while mbedTLS owns its
-    // socket. It also guarantees one bad connection cannot freeze all later
-    // telemetry updates for the lifetime of the display.
-    Serial.println("Flight fetch watchdog fired; restarting network stack.");
-    shouldRestart = true;
+    // Never reboot the panel or tear down the fabric for a slow provider.
+    // Both socket deadlines are bounded. Keep the single request in flight.
+    Serial.println("Flight response late; display continues while the request finishes.");
+    flightFetchStartedMillis = 0;
   }
   if (!animationWasActive) processFetchedFlightResponse();
   if (firmwareUpdateFinished && !animationWasActive) {
@@ -4382,17 +4333,17 @@ void loop() {
     // Do not start another scene while this one is gracefully winding down.
     nextFlightRotationMillis = 0xFFFFFFFFUL;
   }
-  // Present animation frames at a stable 30 fps cadence. In particular, do not keep
-  // clearing and repainting the PSRAM framebuffer between visible frames;
-  // that was the source of the dropped-frame look once Matter was enabled.
+  // Use fixed 30 fps deadlines. Never redraw an intermediate frame twice.
   if (displayAnimationInProgress() && transitionFrameIsDue()) {
     if (letterTransitionActive) updateLetterTransition();
     if (bootToRouteTransitionActive) updateBootToRouteTransition();
     if (idleToRouteTransitionActive) updateIdleToRouteTransition();
     if (routeToIdleTransitionActive) updateRouteToIdleTransition();
+    frameStats.maxDraw = max<unsigned long>(frameStats.maxDraw, micros() - lastTransitionFrameUs);
   }
-  if (!displayAnimationInProgress()) nextTransitionFrameMillis = 0;
+  if (!displayAnimationInProgress()) nextTransitionFrameUs = 0;
   maybeStartFirmwareUpdate();
+#ifndef LED_PLANE_TIMING_BENCH
   if (!deviceConfigRefreshPending && !deviceConfigFetchInProgress && millis() >= nextFlightPollMillis) {
     // Do not let a blocking network refresh erase the exit/enter frames. When
     // a refresh lands on a scene boundary, hold it until the new card has had
@@ -4414,6 +4365,7 @@ void loop() {
       nextFlightPollMillis = millis() + (started ? 60000 : 1000);
     }
   }
+#endif
   if (showingFlightPage() && routeCount > 0 && !letterTransitionActive &&
       !idleToRouteTransitionActive && !routeToIdleTransitionActive && !bootToRouteTransitionActive &&
       millis() >= nextRouteAnimationMillis) {

@@ -29,6 +29,13 @@ jobs:
       - run: python3 ../esp32-rgb-matrix-hello/tools/test_provision_board.py
       - run: python3 ../esp32-rgb-matrix-hello/tools/test_firmware_version.py
       - run: g++ -std=c++11 ../esp32-rgb-matrix-hello/tools/test_aircraft_strobe.cpp -o /tmp/test_aircraft_strobe && /tmp/test_aircraft_strobe
+      - name: Test Matter controls, provisioning, and radar transitions
+        working-directory: esp32-rgb-matrix-hello/tools
+        run: |
+          for test in test_matter_display_rules test_provisioning_mode test_radar_sweep; do
+            g++ -std=c++11 "${test}.cpp" -o "/tmp/${test}"
+            "/tmp/${test}"
+          done
       - run: python3 ../esp32-rgb-matrix-hello/tools/test_aircraft_sprite_lights.py
       - run: python3 ../esp32-rgb-matrix-hello/tools/generate_brand_sprites.py
       - run: python3 ../esp32-rgb-matrix-hello/tools/test_brand_sprites.py
