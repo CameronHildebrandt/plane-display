@@ -1,6 +1,6 @@
 # Matter on the plane display
 
-The experiment starts at `CHECKPOINT_BEFORE_MATTER_0.20`. Only the `anderson_matter_usb` PlatformIO environment enables Matter. The release workflow still selects the ordinary firmware environment. Leave fleet targets alone when testing a USB build.
+The pre-Matter checkpoint is `CHECKPOINT_BEFORE_MATTER_0.20`. USB and OTA candidate builds now enable Matter. The admin panel controls which candidate each display receives.
 
 ## Pairing and ordinary use
 
@@ -8,7 +8,7 @@ The experiment starts at `CHECKPOINT_BEFORE_MATTER_0.20`. Only the `anderson_mat
 - On a board already using Wi-Fi, tap BOOT for **Configure**, then hold BOOT for about three seconds and release. Local USB also accepts `matter pair` followed by a newline. Either action can open a pairing window on a display that already has a controller. On a Wi-Fi-only display an interrupted setup returns to the pairing page on restart.
 - The white-on-black Matter QR gives way to **Pairing** during setup. If the window expires, **Scan again** offers a fresh window with a tap of BOOT. **Paired** means the controller sent CommissioningComplete, its fabric exists, and the rollback timer has disarmed. Finish adding the device in Home Assistant, then tap BOOT for flights. The board keeps serving Matter during this confirmation screen.
 - Home Assistant gets one dimmable light with power and brightness, plus temperature and relative humidity. Every restart restores the physical panel to on and full and reconciles the Matter attributes. Later controller commands take effect normally. BOOT can wake a dark display.
-- The experiment uses the existing provisioned device key from NVS. It does not compile in the developer's local secrets. The local HTTP firmware-upload page is disabled in this USB profile. The existing authenticated, explicitly targeted fleet update path remains available.
+- The experiment uses the existing provisioned device key from NVS. It does not compile in the developer's local secrets. The local HTTP firmware-upload page is disabled in Matter builds. The existing authenticated, explicitly targeted fleet update path remains available.
 
 ## Performance
 
