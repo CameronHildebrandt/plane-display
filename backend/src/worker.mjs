@@ -46,6 +46,7 @@ export async function handle(request, store, env = {}) {
   const path = url.pathname;
   if (path === "/flightdata" && request.method === "GET") return flightData(request, store, env);
   if (path === "/api/device/pairing" && request.method === "POST") return createPairing(request, store, url);
+  if (path === "/api/device/config" && request.method === "POST") return resetDeviceName(request, store);
   if (path === "/api/device/config" && request.method === "GET") return deviceConfig(request, store);
   if (path === "/api/device/provider-health" && request.method === "GET") return providerHealth(request, store, env);
   if (path === "/api/device/rotate" && request.method === "POST") return rotateDeviceKey(request, store);
@@ -277,6 +278,18 @@ async function requestRotation(request, store) {
   if (!device) return json({ error: "Unauthorized" }, 401);
   await store.requestRotation(device.id, unix());
   return json({ ok: true, message: "The display will receive a replacement key at its next check-in." });
+}
+
+const DEFAULT_DISPLAY_NAME = "Identifly Plane Display";
+
+async function resetDeviceName(request, store) {
+  const device = await authenticateDevice(request, store);
+  if (!device) return json({ error: "Device authentication required" }, 401);
+  const body = await request.json().catch(() => null);
+  const resetId = body?.resetId;
+  if (!Number.isInteger(resetId) || resetId < 1 || resetId > 0xffffffff) return json({ error: "Invalid reset ID" }, 422);
+  await store.resetDeviceName(device.id, resetId, DEFAULT_DISPLAY_NAME, unix());
+  return json({ name: (await store.getDevice(device.id)).name }, 200, { "Cache-Control": "no-store" });
 }
 
 async function deviceConfig(request, store) {
@@ -1335,7 +1348,7 @@ function cleanTailNumber(value) { const tail = typeof value === "string" ? value
 function cleanTrackedTitle(value) { return typeof value === "string" ? value.trim().slice(0, 80) || null : null; }
 function cleanDate(value) { return typeof value === "string" && /^\d{4}-\d{2}-\d{2}$/.test(value) && !Number.isNaN(Date.parse(`${value}T00:00:00Z`)) ? value : null; }
 function isoDate() { return new Date().toISOString().slice(0, 10); }
-function cleanName(value) { return typeof value === "string" ? value.trim().slice(0, 80) || "My plane display" : "My plane display"; }
+function cleanName(value) { return typeof value === "string" ? value.trim().slice(0, 80) || DEFAULT_DISPLAY_NAME : DEFAULT_DISPLAY_NAME; }
 function json(value, status = 200, headers = {}) { return new Response(JSON.stringify(value), { status, headers: { "Content-Type": "application/json; charset=utf-8", ...headers } }); }
 function unix() { return Math.floor(Date.now() / 1000); }
 function randomToken() { const bytes = crypto.getRandomValues(new Uint8Array(32)); return btoa(String.fromCharCode(...bytes)).replaceAll("+", "-").replaceAll("/", "_").replaceAll("=", ""); }
@@ -1373,6 +1386,10 @@ export class D1Store {
   async consumePairing(h, now) { const row = await this.db.prepare("UPDATE pairing_codes SET used_at = ? WHERE token_hash = ? AND used_at IS NULL AND expires_at > ? RETURNING device_id").bind(now, h, now).first(); return row?.device_id || null; }
   async createSession(h, id, expires, now) { await this.db.prepare("INSERT INTO sessions (token_hash, device_id, expires_at, created_at) VALUES (?, ?, ?, ?)").bind(h, id, expires, now).run(); }
   async findDeviceBySessionHash(h, now) { return deviceRow(await this.db.prepare("SELECT d.* FROM sessions s JOIN devices d ON d.id=s.device_id WHERE s.token_hash=? AND s.expires_at > ?").bind(h, now).first()); }
+  async resetDeviceName(id, resetId, name, now) {
+    await this.db.prepare("UPDATE devices SET name=?, last_name_reset=?, updated_at=? WHERE id=? AND last_name_reset IS NOT ?")
+      .bind(name, resetId, now, id, resetId).run();
+  }
   async updateSettings(id, s, now) { await this.db.prepare("UPDATE devices SET name=?, latitude=?, longitude=?, radius_km=?, include_grounded=?, hide_incomplete_data=?, debug_mode=?, updated_at=? WHERE id=?").bind(s.name, s.latitude, s.longitude, s.radiusKm, s.includeGrounded ? 1 : 0, s.hideIncompleteData ? 1 : 0, s.debugMode || "", now, id).run(); }
   async requestRotation(id, now) { await this.db.prepare("UPDATE devices SET rotation_requested=1, updated_at=? WHERE id=?").bind(now, id).run(); }
   async rotateKey(id, next, prior, expires, now) { await this.db.prepare("UPDATE devices SET api_key_hash=?, previous_api_key_hash=?, previous_key_expires_at=?, rotation_requested=0, updated_at=? WHERE id=?").bind(next, prior, expires, now, id).run(); }

@@ -170,7 +170,7 @@ def register(state):
 def main():
     parser = argparse.ArgumentParser(description="Provision one blank ESP32 display; existing NVS is never erased by a new run.")
     parser.add_argument("--version", help="Firmware version to install, chosen from the admin catalog")
-    parser.add_argument("--name", default="New Plane Display")
+    parser.add_argument("--name", default="Identifly Plane Display")
     parser.add_argument("--latitude", type=float, default=43.676111)
     parser.add_argument("--longitude", type=float, default=-79.630556)
     parser.add_argument("--radius-km", type=float, default=50)

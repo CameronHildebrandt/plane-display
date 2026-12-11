@@ -21,6 +21,10 @@ export class LocalStore {
   async consumePairing(tokenHash, now) { const p = this.pairings.get(tokenHash); if (!p || p.used || p.expiresAt <= now) return null; p.used = true; return p.deviceId; }
   async createSession(tokenHash, deviceId, expiresAt) { this.sessions.set(tokenHash, { deviceId, expiresAt }); }
   async findDeviceBySessionHash(tokenHash, now) { const s = this.sessions.get(tokenHash); return s && s.expiresAt > now ? this.devices.get(s.deviceId) : null; }
+  async resetDeviceName(id, resetId, name) {
+    const device = this.devices.get(id);
+    if (device.lastNameReset !== resetId) Object.assign(device, { name, lastNameReset: resetId });
+  }
   async updateSettings(id, settings) { Object.assign(this.devices.get(id), settings); }
   async requestRotation(id) { this.devices.get(id).rotationRequested = true; }
   async rotateKey(id, nextKeyHash, priorKeyHash, previousKeyExpiresAt) { Object.assign(this.devices.get(id), { apiKeyHash: nextKeyHash, previousApiKeyHash: priorKeyHash, previousKeyExpiresAt, rotationRequested: false }); }

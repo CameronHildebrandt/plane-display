@@ -8,6 +8,7 @@
 #include <atomic>
 #include <HTTPClient.h>
 #include <Preferences.h>
+#include <nvs.h>
 #include <qrcode.h>
 #include <Update.h>
 #include <WebServer.h>
@@ -263,7 +264,10 @@ bool showingNoPlanes = false;
 bool bootTransitionPending = false;
 bool bootToRouteTransitionActive = false;
 float bootExitChevronProgress = 0.0f;
-char bootDisplayName[49] = "PLANE DISPLAY";
+constexpr char kDefaultDisplayName[] = "Identifly Plane Display";
+char bootDisplayName[49] = "Identifly Plane Display";
+uint32_t pendingNameReset = 0;
+unsigned long nextNameResetRetry = 0;
 // The initial factory/provisioning build supplies this once. Afterwards the
 // board-owned copy in NVS is authoritative, so a shared OTA firmware image
 // cannot accidentally turn several displays into the same backend device.
@@ -2191,7 +2195,7 @@ void drawBootName(uint8_t /*brightness*/) {
   const size_t length = strlen(bootDisplayName);
   if (length <= 18) {
     strlcpy(first, bootDisplayName, sizeof(first));
-    drawMinecraftBoldCapsCentered(first, 28, black);
+    drawMinecraftBoldTextCentered(first, 64, 28, black);
     return;
   }
   size_t split = 18;
@@ -2200,8 +2204,8 @@ void drawBootName(uint8_t /*brightness*/) {
   memcpy(first, bootDisplayName, min(split, sizeof(first) - 1));
   first[min(split, sizeof(first) - 1)] = '\0';
   strlcpy(second, bootDisplayName + (bootDisplayName[split] == ' ' ? split + 1 : split), sizeof(second));
-  drawMinecraftBoldCapsCentered(first, 23, black);
-  drawMinecraftBoldCapsCentered(second, 34, black);
+  drawMinecraftBoldTextCentered(first, 64, 23, black);
+  drawMinecraftBoldTextCentered(second, 64, 34, black);
 }
 
 void drawBootHoldText(uint8_t brightness = 255) {
@@ -3117,7 +3121,7 @@ void drawMatterQr() {
   drawMatterQrLabels();
   if (!matterOnboardingPayload.startsWith("MT:") || matterOnboardingPayload.length() > 106 ||
       qrcode_initText(&qr, qrBuffer, kQrVersion, ECC_LOW, matterOnboardingPayload.c_str()) != 0) {
-    const char* status = matterStarted ? "Use Wi-Fi" : "Press BOOT";
+    const char* status = matterStarted ? "Use Wi-Fi" : "Press the button";
     drawCityText(status, 96 - cityTextWidth(status) / 2, 28, 64, 128, white);
     return;
   }
@@ -3306,7 +3310,12 @@ void fetchDeviceConfigTask(void*) {
       request.setTimeout(6000);
       request.addHeader("X-Device-Key", activeDeviceKey());
       addDisplayDiagnostics(request);
-      status = request.GET();
+      if (pendingNameReset) {
+        request.addHeader("Content-Type", "application/json");
+        status = request.POST(String("{\"resetId\":") + pendingNameReset + "}");
+      } else {
+        status = request.GET();
+      }
       if (status == HTTP_CODE_OK) {
         JsonDocument payload;
         const DeserializationError error = deserializeJson(payload, request.getStream());
@@ -3351,6 +3360,11 @@ void processDeviceConfigResponse() {
   if (!deviceConfigFetchFinished) return;
   deviceConfigFetchFinished = false;
   deviceConfigRefreshPending = false;
+  if (pendingNameReset && deviceConfigFetchStatus == HTTP_CODE_OK && deviceConfigFetchedName[0]) {
+    Preferences prefs;
+    if (prefs.begin("led-plane", false) && prefs.remove("reset-name")) pendingNameReset = 0;
+  }
+  if (pendingNameReset) nextNameResetRetry = millis() + 30000;
   if (deviceConfigFetchStatus == HTTP_CODE_OK && deviceConfigFetchedName[0]) {
     cacheBootDisplayName(deviceConfigFetchedName);
     Serial.println("Display configuration refreshed.");
@@ -3743,8 +3757,128 @@ bool leaveMatterSetup() {
          (!prefs.isKey("matter-pairing") || prefs.remove("matter-pairing"));
 }
 
-void handleBootButton() {
-  if (setupRestartPending || !bootButton.update(digitalRead(kBootButtonPin) == LOW, millis())) return;
+// Runs before Wi-Fi or Matter starts, so neither stack can repopulate state
+// under us. Keep the application namespace, device key, serial and OTA state.
+bool finishPendingReset() {
+  Preferences prefs;
+  if (!prefs.begin("led-plane", false)) return false;
+  const uint32_t resetId = prefs.getUInt("reset-work", 0);
+  if (!resetId) return true;
+  for (const char* ns : {"nvs.net80211", "CHIP_KVS", "chip-config", "esp_matter_kvs", "nimble_bond"}) {
+    nvs_handle_t handle;
+    esp_err_t result = nvs_open(ns, NVS_READONLY, &handle);
+    if (result == ESP_ERR_NVS_NOT_FOUND) continue;
+    if (result != ESP_OK) return false;
+    nvs_close(handle);
+    if (nvs_open(ns, NVS_READWRITE, &handle) != ESP_OK) return false;
+    result = nvs_erase_all(handle);
+    if (result == ESP_OK) result = nvs_commit(handle);
+    nvs_close(handle);
+    if (result != ESP_OK) return false;
+  }
+  for (const char* key : {"ssid", "pass", "matter-pairing", "matter-enrolled", "wifi-setup-mode", "display-name"}) {
+    if (prefs.isKey(key) && !prefs.remove(key)) return false;
+  }
+  pairingOnce = 0;
+  return prefs.putUInt("reset-name", resetId) && prefs.remove("reset-work");
+}
+
+void restoreAfterResetWarning() {
+  matrix.setBrightness8(matterDisplayEnabled ? matterBrightness : 0);
+  if (bootIntoMatterPairingScreen) {
+    const auto status = DisplayMatter::setupStatus();
+    if (status == DisplayMatter::SetupStatus::Unavailable) {
+      drawMatterStatus("Setup unavailable", "Press the button", "for Wi-Fi or flights");
+    } else {
+      shownSetupStatus = DisplayMatter::SetupStatus::Unavailable; // repaint on next status poll
+    }
+  } else if (bootIntoWifiSetupPortal) {
+    drawNetworkOfflineScreen();
+  } else if (showingPairingQr) {
+    pairingQrLoadingPainted = false;
+    fetchAndDrawPairingQr();
+  } else if (bootTransitionPending) {
+    clearMatrixForScene(visibleColor(kBootPink.red, kBootPink.green, kBootPink.blue));
+    drawBootHoldText();
+  } else if (routeCount) {
+    // A partially drawn transition used pixels covered by the overlay.
+    // Resume with a complete flight card and a fresh dwell period.
+    bootToRouteTransitionActive = idleToRouteTransitionActive = routeToIdleTransitionActive = false;
+    letterTransitionActive = rotationPipTransitionActive = rotationIndicatorResetActive = routeProgressAnimationActive = false;
+    showingNoPlanes = false;
+    nextFlightRotationMillis = millis() + kFlightRotationMillis;
+    drawCurrentRoute();
+  } else {
+    drawNoPlanesFrame();
+  }
+}
+
+bool handleResetHold(uint32_t now) {
+  enum class Phase { Idle, Warning, Dismiss, Resetting };
+  static Phase phase = Phase::Idle;
+  static uint32_t started = 0;
+  static float edge = 0;
+  static int lastSeconds = -1;
+  const uint32_t held = bootButton.heldMillis(now);
+  const auto red = visibleColor(255, 0, 0);
+  if (phase == Phase::Idle) {
+    if (held < provisioning::ShortPress::warnAt) return false;
+    phase = Phase::Warning;
+    started = now;
+    edge = 0;
+    lastSeconds = -1;
+    matrix.setBrightness8(255);
+  }
+
+  if (phase == Phase::Warning && !bootButton.pressed()) {
+    phase = Phase::Dismiss;
+    started = now;
+    edge = 0;
+  }
+  if (phase == Phase::Resetting) {
+    // GPIO0 selects the ROM loader if the chip restarts with it grounded.
+    if (!bootButton.pressed() && now - started >= 500) ESP.restart();
+    return true;
+  }
+  const float next = min(1.0f, static_cast<float>(now - started) / 450);
+  drawBootChevronLeadingEdge(edge, next, phase == Phase::Dismiss ? 0 : red);
+  edge = next;
+  if (phase == Phase::Dismiss) {
+    if (edge == 1) { phase = Phase::Idle; restoreAfterResetWarning(); }
+    return true;
+  }
+  if (held >= provisioning::ShortPress::resetAt) {
+    Preferences prefs;
+    if (!prefs.begin("led-plane", false) || !prefs.putUInt("reset-work", esp_random() | 1u)) {
+      drawMatterStatus("Reset failed", "Release the button", "and try again");
+      return true;
+    }
+    matrix.fillRect(0, 19, matrix.width(), 30, red);
+    const int width = boldTextWidth("Resetting");
+    const int x = (matrix.width() - width - 9) / 2;
+    drawMinecraftBoldText("Resetting", x, 24, 0);
+    for (int i = 0; i < 3; ++i) matrix.drawPixel(x + width + 2 + i * 3, 30, 0);
+    drawCityText("0 seconds", 64 - cityTextWidth("0 seconds") / 2, 36, 0, 128, 0);
+    phase = Phase::Resetting;
+    started = now;
+    return true;
+  }
+  if (edge == 1) {
+    const int seconds = (provisioning::ShortPress::resetAt - held + 999) / 1000;
+    if (seconds != lastSeconds) {
+      if (lastSeconds < 0) drawMinecraftBoldTextCentered("Keep holding to reset", 64, 24, 0);
+      else matrix.fillRect(32, 36, 64, 7, red);
+      char text[12];
+      snprintf(text, sizeof(text), "%d second%s", seconds, seconds == 1 ? "" : "s");
+      drawCityText(text, 64 - cityTextWidth(text) / 2, 36, 0, 128, 0);
+      lastSeconds = seconds;
+    }
+  }
+  return true;
+}
+
+void handleButtonRelease() {
+  if (setupRestartPending) return;
   if (!matterDisplayEnabled || matterBrightness != 255) {
     if (matterStarted) DisplayMatter::requestFullBrightness();
     applyMatterDisplayState(true, 255);
@@ -3834,7 +3968,8 @@ void loadDisplayPreferences() {
        ((!hasCommittedMatter && preferences.getBool("matter-pairing", false)) ||
         (esp_reset_reason() == ESP_RST_SW && pairingOnce == kPairingOnce)));
   pairingOnce = 0;
-  const String savedName = preferences.getString("display-name", "PLANE DISPLAY");
+  pendingNameReset = preferences.getUInt("reset-name", 0);
+  const String savedName = preferences.getString("display-name", kDefaultDisplayName);
   strlcpy(bootDisplayName, savedName.c_str(), sizeof(bootDisplayName));
   uint32_t setupUuid = preferences.getULong("setup-uuid", 0);
   if (setupUuid == 0) {
@@ -3869,12 +4004,12 @@ void saveDisplayPreferences() {
 }
 
 void cacheBootDisplayName(const char* name) {
-  if (!name || !name[0]) return;
+  if (pendingNameReset || !name || !name[0]) return;
   char normalized[sizeof(bootDisplayName)] = {};
   size_t output = 0;
   for (const char* character = name; *character && output + 1 < sizeof(normalized); ++character) {
-    const char value = toupper(static_cast<unsigned char>(*character));
-    normalized[output++] = (value >= 'A' && value <= 'Z') || value == ' ' || value == '-' || value == '\'' ? value : ' ';
+    const char value = *character;
+    normalized[output++] = (value >= 'a' && value <= 'z') || (value >= 'A' && value <= 'Z') || value == ' ' || value == '-' || value == '\'' ? value : ' ';
   }
   while (output > 0 && normalized[output - 1] == ' ') --output;
   normalized[output] = '\0';
@@ -4061,7 +4196,7 @@ void startNetworkForBootPage() {
     if (startMatter(true)) {
       DisplayMatter::openSetupWindow();
     } else {
-      drawMatterStatus("Setup unavailable", "Press BOOT", "for Wi-Fi or flights");
+      drawMatterStatus("Setup unavailable", "Press the button", "for Wi-Fi or flights");
     }
     return;
   }
@@ -4125,12 +4260,12 @@ void monitorWifiConnectivity() {
           prefs.end();
           saveWifiCredentials(); // Independent Wi-Fi fallback if CHIP is unavailable.
           setupConfirmed = true;
-          drawMatterStatus("Paired", "Finish in Home Assistant", "BOOT for flights");
+          drawMatterStatus("Paired", "Finish in Home Assistant", "Tap the button for flights");
           Serial.println("Matter pairing confirmed; waiting for BOOT.");
           break;
         }
         case DisplayMatter::SetupStatus::Closed:
-          drawMatterStatus("Scan again", "Press BOOT to retry", "Hold BOOT to leave");
+          drawMatterStatus("Scan again", "Tap the button to retry", "Hold the button to leave");
           break;
         case DisplayMatter::SetupStatus::Unavailable: break;
       }
@@ -4185,6 +4320,9 @@ void setup() {
   suppressMatterThisBoot = matterStartupMarker == kStartingMatter &&
       (reset == ESP_RST_PANIC || reset == ESP_RST_TASK_WDT || reset == ESP_RST_INT_WDT || reset == ESP_RST_WDT);
   if (!suppressMatterThisBoot) matterStartupMarker = 0;
+  // Complete a confirmed reset before any network stack can load or rewrite
+  // persisted credentials. A power cut leaves the marker for the next boot.
+  while (!finishPendingReset()) { Serial.println("Retrying setup reset."); delay(1000); }
   loadDisplayPreferences();
   if (suppressMatterThisBoot) {
     Serial.println("Matter startup fault on preceding boot; keeping the display available.");
@@ -4250,7 +4388,10 @@ void loop() {
     }
   }
 #endif
-  handleBootButton();
+  const uint32_t buttonNow = millis();
+  const bool shortRelease = bootButton.update(digitalRead(kBootButtonPin) == LOW, buttonNow);
+  if (handleResetHold(buttonNow)) { delay(4); return; }
+  if (shortRelease) handleButtonRelease();
   if (setupRestartPending && int32_t(millis() - setupRestartAt) >= 0 && digitalRead(kBootButtonPin) == HIGH)
     ESP.restart();
   const bool animationWasActive = displayAnimationInProgress();
@@ -4277,6 +4418,8 @@ void loop() {
   if (localUpdaterEnabled && !animationWasActive) updateServer.handleClient();
   if (!matterDisplayEnabled) { delay(2); return; }
   if (!animationWasActive) {
+    if (pendingNameReset && !deviceConfigFetchInProgress && !deviceConfigFetchFinished &&
+        int32_t(millis() - nextNameResetRetry) >= 0) deviceConfigRefreshPending = true;
     updatePairingQrRequest();
     processDeviceConfigResponse();
     if (backgroundWorkMayStart()) maybeStartDeviceConfigRefresh();

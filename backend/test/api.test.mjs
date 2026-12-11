@@ -15,6 +15,23 @@ const liveSource = { fetch: async (url, init = {}) => {
   return new Response(JSON.stringify({ ac: [{ hex: "c04abc", flight: "WJA410  ", r: "C-TEST", t: "B38M", alt_baro: 35000, baro_rate: -630, gs: 441, track: 67, lat: 53.6, lon: -113.6, dst: 5 }] }));
 } };
 
+test("physical reset changes only the authenticated display's name and is safe to retry", async () => {
+  const { store, key } = await setup();
+  const other = { ...await store.getDevice("test"), id: "other", name: "Other display", apiKeyHash: "other-key" };
+  store.devices.set(other.id, other);
+  const reset = (deviceKey, resetId) => handle(request("/api/device/config", {
+    method: "POST", headers: { "X-Device-Key": deviceKey }, body: JSON.stringify({ resetId, id: other.id })
+  }), store);
+  assert.equal((await reset("invalid", 123)).status, 401);
+  assert.equal((await reset(key, 0)).status, 422);
+  const before = { ...await store.getDevice("test") };
+  assert.equal((await (await reset(key, 123)).json()).name, "Identifly Plane Display");
+  assert.deepEqual(await store.getDevice("test"), { ...before, name: "Identifly Plane Display", lastNameReset: 123 });
+  await store.updateSettings("test", { name: "Renamed after reset" });
+  assert.equal((await (await reset(key, 123)).json()).name, "Renamed after reset");
+  assert.equal((await store.getDevice("other")).name, "Other display");
+});
+
 test("device fetches cached flight-data contract", async () => {
   const { store, key } = await setup();
   const response = await handle(request("/flightdata", { headers: { "X-Device-Key": key } }), store, liveSource);
