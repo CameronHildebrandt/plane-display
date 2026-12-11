@@ -143,6 +143,8 @@ bool bootIntoWifiSetupPortal = false;
 bool bootIntoMatterPairingScreen = false;
 bool hasCommittedWifi = false;
 bool hasCommittedMatter = false;
+bool setupConfirmed = false;
+DisplayMatter::SetupStatus shownSetupStatus = DisplayMatter::SetupStatus::Unavailable;
 RTC_NOINIT_ATTR uint32_t pairingOnce;
 RTC_NOINIT_ATTR uint32_t matterStartupMarker;
 constexpr uint32_t kStartingMatter = 0x4d535452;
@@ -3059,7 +3061,7 @@ void drawPairingQrLabels() {
   drawCityText(firstInstruction, 32 - cityTextWidth(firstInstruction) / 2, 34, 0, 64, dimWhite);
   drawCityText(secondInstruction, 32 - cityTextWidth(secondInstruction) / 2, 42, 0, 64, dimWhite);
   drawCityText(thirdInstruction, 32 - cityTextWidth(thirdInstruction) / 2, 49, 0, 64, dimWhite);
-  if (kMatterRuntimeEnabled && hasCommittedWifi && !hasCommittedMatter) {
+  if (kMatterRuntimeEnabled && hasCommittedWifi) {
     const char* hint = "Hold: Matter";
     drawCityText(hint, 32 - cityTextWidth(hint) / 2, 57, 0, 64, dimWhite);
   }
@@ -3103,8 +3105,8 @@ String matterPayloadFromOnboardingUrl(const String& onboardingUrl) {
 }
 
 void drawMatterQr() {
-  // Use the native MT: payload, conventional polarity and a four-module
-  // quiet zone. Version 5-L holds at most 106 bytes even in byte mode.
+  // Use the same white modules on black as the Wi-Fi and Configure codes.
+  // Centering keeps more than four blank modules on each side.
   constexpr uint8_t kQrVersion = 5;
   uint8_t qrBuffer[qrcode_getBufferSize(kQrVersion)];
   QRCode qr;
@@ -3122,12 +3124,19 @@ void drawMatterQr() {
   Serial.printf("Matter QR rendered: %u modules, quiet zone 4.\n", qr.size);
   const int16_t left = matrix.width() / 2 + (matrix.width() / 2 - qr.size) / 2;
   const int16_t top = (matrix.height() - qr.size) / 2;
-  matrix.fillRect(left - 4, top - 4, qr.size + 8, qr.size + 8, white);
   for (uint8_t y = 0; y < qr.size; ++y) {
     for (uint8_t x = 0; x < qr.size; ++x) {
-      if (qrcode_getModule(&qr, x, y)) matrix.drawPixel(left + x, top + y, black);
+      if (qrcode_getModule(&qr, x, y)) matrix.drawPixel(left + x, top + y, white);
     }
   }
+}
+
+void drawMatterStatus(const char* title, const char* first, const char* second) {
+  const auto white = matrix.color565(255, 255, 255);
+  clearMatrixForScene(matrix.color565(0, 0, 0));
+  drawMinecraftBoldTextCentered(title, 64, 14, white);
+  drawCityText(first, 64 - cityTextWidth(first) / 2, 34, 0, 128, white);
+  drawCityText(second, 64 - cityTextWidth(second) / 2, 45, 0, 128, white);
 }
 
 void drawPairingQr(const String& url) {
@@ -3716,23 +3725,49 @@ bool startMatter(bool pairing) {
   return matterStarted;
 }
 
+void requestMatterSetup() {
+  if (!hasCommittedMatter) {
+    // Preserve a Wi-Fi-only board's pending setup if pairing is interrupted.
+    Preferences prefs;
+    if (!prefs.begin("led-plane", false) || !prefs.putBool("matter-pairing", true)) return;
+  }
+  // An already-paired display opens a fresh window only on a physical request.
+  pairingOnce = kPairingOnce;
+  setupRestartPending = true;
+  setupRestartAt = millis();
+}
+
+bool leaveMatterSetup() {
+  Preferences prefs;
+  return prefs.begin("led-plane", false) &&
+         (!prefs.isKey("matter-pairing") || prefs.remove("matter-pairing"));
+}
+
 void handleBootButton() {
   if (setupRestartPending || !bootButton.update(digitalRead(kBootButtonPin) == LOW, millis())) return;
   if (!matterDisplayEnabled || matterBrightness != 255) {
     if (matterStarted) DisplayMatter::requestFullBrightness();
     applyMatterDisplayState(true, 255);
   }
-  if (kMatterRuntimeEnabled && !hasCommittedMatter && hasCommittedWifi &&
+  if (kMatterRuntimeEnabled && hasCommittedWifi &&
       activePage == DisplayPage::ConfigureQr && bootButton.pairingGesture()) {
-    pairingOnce = kPairingOnce;
-    setupRestartPending = true;
-    setupRestartAt = millis();
+    requestMatterSetup();
     return;
   }
-  if (bootIntoMatterPairingScreen && hasCommittedWifi) {
-    setupRestartPending = true;
-    setupRestartAt = millis();
-    return;
+  if (bootIntoMatterPairingScreen) {
+    const auto status = DisplayMatter::setupStatus();
+    if (status == DisplayMatter::SetupStatus::Confirmed && !setupConfirmed) return;
+    if (status == DisplayMatter::SetupStatus::Connecting && !bootButton.pairingGesture()) return;
+    if (status == DisplayMatter::SetupStatus::Closed && !bootButton.pairingGesture()) {
+      DisplayMatter::openSetupWindow();
+      return;
+    }
+    if (!leaveMatterSetup()) return;
+    if (hasCommittedWifi || setupConfirmed) {
+      setupRestartPending = true;
+      setupRestartAt = millis();
+      return;
+    }
   }
   if (bootIntoMatterPairingScreen || bootIntoWifiSetupPortal) {
     if (!kMatterRuntimeEnabled) return;
@@ -3795,8 +3830,9 @@ void loadDisplayPreferences() {
                                            preferences.getBool("wifi-setup-mode", false));
   bootIntoWifiSetupPortal = mode == provisioning::Mode::Wifi;
   bootIntoMatterPairingScreen = mode == provisioning::Mode::Matter ||
-      (kMatterRuntimeEnabled && hasCommittedWifi && !hasCommittedMatter &&
-       esp_reset_reason() == ESP_RST_SW && pairingOnce == kPairingOnce);
+      (kMatterRuntimeEnabled && hasCommittedWifi &&
+       ((!hasCommittedMatter && preferences.getBool("matter-pairing", false)) ||
+        (esp_reset_reason() == ESP_RST_SW && pairingOnce == kPairingOnce)));
   pairingOnce = 0;
   const String savedName = preferences.getString("display-name", "PLANE DISPLAY");
   strlcpy(bootDisplayName, savedName.c_str(), sizeof(bootDisplayName));
@@ -4021,9 +4057,12 @@ void startNetworkForBootPage() {
   }
   if (bootIntoMatterPairingScreen) {
     activePage = DisplayPage::MatterQr;
-    drawMatterQr();
-    startMatter(true);
-    drawMatterQr();
+    drawMatterStatus("Matter", "Opening setup", "");
+    if (startMatter(true)) {
+      DisplayMatter::openSetupWindow();
+    } else {
+      drawMatterStatus("Setup unavailable", "Press BOOT", "for Wi-Fi or flights");
+    }
     return;
   }
   flightPageStartedAt = millis();
@@ -4070,18 +4109,39 @@ void monitorWifiConnectivity() {
   nextCheck = now + 250;
   if (bootIntoMatterPairingScreen || bootIntoWifiSetupPortal) {
     if (setupRestartPending) return;
-    const bool completed = bootIntoMatterPairingScreen ? DisplayMatter::commissioned()
-                                                      : WiFi.status() == WL_CONNECTED;
-    if (!completed) return;
+    if (bootIntoMatterPairingScreen) {
+      const auto status = DisplayMatter::setupStatus();
+      if (status == shownSetupStatus) return;
+      switch (status) {
+        case DisplayMatter::SetupStatus::Ready: drawMatterQr(); break;
+        case DisplayMatter::SetupStatus::Connecting:
+          drawMatterStatus("Pairing", "Continue in", "Home Assistant");
+          break;
+        case DisplayMatter::SetupStatus::Confirmed: {
+          Preferences prefs;
+          if (!prefs.begin("led-plane", false) || !prefs.putBool("matter-enrolled", true)) return;
+          prefs.putBool("wifi-setup-mode", false);
+          if (prefs.isKey("matter-pairing")) prefs.remove("matter-pairing");
+          prefs.end();
+          saveWifiCredentials(); // Independent Wi-Fi fallback if CHIP is unavailable.
+          setupConfirmed = true;
+          drawMatterStatus("Paired", "Finish in Home Assistant", "BOOT for flights");
+          Serial.println("Matter pairing confirmed; waiting for BOOT.");
+          break;
+        }
+        case DisplayMatter::SetupStatus::Closed:
+          drawMatterStatus("Scan again", "Press BOOT to retry", "Hold BOOT to leave");
+          break;
+        case DisplayMatter::SetupStatus::Unavailable: break;
+      }
+      shownSetupStatus = status;
+      return;
+    }
+    if (WiFi.status() != WL_CONNECTED || !saveWifiCredentials()) return;
     Preferences prefs;
     if (!prefs.begin("led-plane", false)) return;
-    if (bootIntoMatterPairingScreen && !prefs.putBool("matter-enrolled", true)) { prefs.end(); return; }
     prefs.putBool("wifi-setup-mode", false);
     prefs.end();
-    if (bootIntoWifiSetupPortal && !saveWifiCredentials()) return;
-    if (bootIntoMatterPairingScreen) saveWifiCredentials();  // independent Wi-Fi recovery after a stack fault
-    // Complete the commissioning acknowledgement before switching back to
-    // full-depth scanout and starting the operational stack without BLE.
     setupRestartAt = now + 2000;
     setupRestartPending = true;
     return;
@@ -4174,7 +4234,7 @@ void loop() {
   // Wired access only. The same one-shot page is available via a two-second
   // hold on Configure. No password, network reset, or fabric removal here.
   static uint32_t nextUsbCheck = 0;
-  if (hasCommittedWifi && !hasCommittedMatter && !bootIntoMatterPairingScreen &&
+  if (hasCommittedWifi && !bootIntoMatterPairingScreen &&
       !setupRestartPending && int32_t(millis() - nextUsbCheck) >= 0) {
     nextUsbCheck = millis() + 100;
     constexpr char command[] = "matter pair\n";
@@ -4184,7 +4244,7 @@ void loop() {
       if (c == '\r') continue;
       pos = c == command[pos] ? pos + 1 : 0;
       if (pos == sizeof(command) - 1) {
-        pos = 0; pairingOnce = kPairingOnce; setupRestartPending = true; setupRestartAt = millis();
+        pos = 0; requestMatterSetup();
         break;
       }
     }
@@ -4194,7 +4254,9 @@ void loop() {
   if (setupRestartPending && int32_t(millis() - setupRestartAt) >= 0 && digitalRead(kBootButtonPin) == HIGH)
     ESP.restart();
   const bool animationWasActive = displayAnimationInProgress();
-  if (matterStarted) {
+  // A controller can restore a stored light level during its interview.
+  // Keep the setup instructions and the confirmation visible until BOOT.
+  if (matterStarted && !bootIntoMatterPairingScreen) {
     DisplayMatter::setQuiet(matterDisplayEnabled && (animationWasActive || flightSceneTransitionIsImminent()));
     static uint32_t nextLightFrame = 0;
     if (int32_t(millis() - nextLightFrame) >= 0) {

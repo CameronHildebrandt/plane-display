@@ -21,6 +21,8 @@ std::atomic<bool> paired{false}, station{false}, controller{false}, quiet{false}
 bool acceptCommands = false;  // CHIP lock only
 bool operational = false;    // immutable once worker starts
 bool active = false;         // boot/renderer only
+chip::FabricIndex completedFabric = chip::kUndefinedFabricIndex;  // CHIP lock only
+bool pairingSession = false; // CHIP lock only
 TaskHandle_t worker = nullptr;
 constexpr unsigned kFull = 0x100u | 255u;
 std::atomic<unsigned> desired{kFull};
@@ -127,9 +129,17 @@ void service(void*) {
   }
 }
 
-void onEvent(matterEvent_t event, const chip::DeviceLayer::ChipDeviceEvent*) {
+void onEvent(matterEvent_t event, const chip::DeviceLayer::ChipDeviceEvent* detail) {
   switch (event) {
-    case MATTER_COMMISSIONING_COMPLETE: paired.store(true); break;
+    case MATTER_COMMISSIONING_SESSION_STARTED: pairingSession = true; break;
+    case MATTER_COMMISSIONING_SESSION_STOPPED:
+    case MATTER_FAIL_SAFE_TIMER_EXPIRED: pairingSession = false; break;
+    case MATTER_COMMISSIONING_COMPLETE:
+      completedFabric = detail->CommissioningComplete.fabricIndex;
+      pairingSession = false;
+      paired.store(Matter.isDeviceCommissioned());
+      Serial.println("Matter controller sent CommissioningComplete.");
+      break;
     case MATTER_FABRIC_REMOVED:
       if (!Matter.isDeviceCommissioned()) { paired.store(false); controller.store(false); }
       break;
@@ -163,7 +173,7 @@ bool begin(bool pairing, const char* name, const char* serial, uint32_t pin, uin
   if (!Matter.setVendorName("identi.fly") || !Matter.setProductName("Plane Display") ||
       !Matter.setDeviceName(label) || !Matter.setSerialNumber(serial) ||
       !Matter.selectNetwork(MATTER_NETWORK_WIFI) || !Matter.setBLECommissioningEnabled(pairing) ||
-      !Matter.setBLEMemoryReleaseEnabled(true) || !Matter.setSetupPasscode(pin) ||
+      !Matter.setBLEMemoryReleaseEnabled(!pairing) || !Matter.setSetupPasscode(pin) ||
       !Matter.setSetupDiscriminator(disc)) return unavailable("profile");
   Matter.onEvent(onEvent);
   light.onChange([](bool on, uint8_t level) { publishLight(on, level); return true; });
@@ -225,6 +235,27 @@ bool exerciseLight(bool on, uint8_t level) {
 #endif
 
 String onboardingUrl() { return active ? Matter.getOnboardingQRCodeUrl() : String(); }
+SetupStatus setupStatus() {
+  if (!active) return SetupStatus::Unavailable;
+  esp_matter::lock::ScopedChipStackLock lock(portMAX_DELAY);
+  auto& server = chip::Server::GetInstance();
+  if (!server.GetFailSafeContext().IsFailSafeFullyDisarmed()) return SetupStatus::Connecting;
+  if (completedFabric != chip::kUndefinedFabricIndex && server.GetFabricTable().FindFabricWithIndex(completedFabric))
+    return SetupStatus::Confirmed;
+  if (pairingSession) return SetupStatus::Connecting;
+  return server.GetCommissioningWindowManager().IsCommissioningWindowOpen() ? SetupStatus::Ready : SetupStatus::Closed;
+}
+bool openSetupWindow() {
+  // Physical setup mode only. The SDK can already have a window on a blank
+  // board. An existing fabric requires an explicit local request to add another.
+  if (!active || operational) return false;
+  esp_matter::lock::ScopedChipStackLock lock(portMAX_DELAY);
+  auto& server = chip::Server::GetInstance();
+  auto& window = server.GetCommissioningWindowManager();
+  if (window.IsCommissioningWindowOpen()) return true;
+  if (pairingSession || !server.GetFailSafeContext().IsFailSafeFullyDisarmed()) return false;
+  return window.OpenBasicCommissioningWindow() == CHIP_NO_ERROR;
+}
 bool commissioned() { return paired.load(); }
 bool wifiConnected() { return station.load(); }
 bool controllerConnected() { return controller.load(); }
@@ -249,6 +280,8 @@ void requestFullBrightness() {
 }
 #else
 namespace DisplayMatter {
+SetupStatus setupStatus() { return SetupStatus::Unavailable; }
+bool openSetupWindow() { return false; }
 bool begin(bool, const char*, const char*, uint32_t, uint16_t) { return false; }
 String onboardingUrl() { return {}; }
 bool commissioned() { return false; }

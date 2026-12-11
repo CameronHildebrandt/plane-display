@@ -5,8 +5,9 @@ The experiment starts at `CHECKPOINT_BEFORE_MATTER_0.20`. Only the `anderson_mat
 ## Pairing and ordinary use
 
 - On a board without saved Wi-Fi, startup shows a local Matter QR. Scan it with Home Assistant's **Add Matter device** flow. A short press and release of BOOT switches to the Wi-Fi portal. Only one provisioning service runs at a time.
-- On a board already set up over Wi-Fi, a short BOOT press opens **Configure**. Hold BOOT for two to four seconds on that screen and release it to open Matter setup. Alternatively, send `matter pair` followed by a newline over local USB serial. This request lasts one boot, preserves the Wi-Fi credentials and is ignored on a paired board. A short press leaves the QR and returns a configured board to flights.
-- On completion the board restarts into its full-colour flight display. Home Assistant gets one dimmable light with power and brightness, plus temperature and relative humidity. Every restart restores the physical panel to on and full and reconciles the Matter attributes. Later controller commands take effect normally. BOOT can wake a dark display.
+- On a board already using Wi-Fi, tap BOOT for **Configure**, then hold BOOT for about three seconds and release. Local USB also accepts `matter pair` followed by a newline. Either action can open a pairing window on a display that already has a controller. On a Wi-Fi-only display an interrupted setup returns to the pairing page on restart.
+- The white-on-black Matter QR gives way to **Pairing** during setup. If the window expires, **Scan again** offers a fresh window with a tap of BOOT. **Paired** means the controller sent CommissioningComplete, its fabric exists, and the rollback timer has disarmed. Finish adding the device in Home Assistant, then tap BOOT for flights. The board keeps serving Matter during this confirmation screen.
+- Home Assistant gets one dimmable light with power and brightness, plus temperature and relative humidity. Every restart restores the physical panel to on and full and reconciles the Matter attributes. Later controller commands take effect normally. BOOT can wake a dark display.
 - The experiment uses the existing provisioned device key from NVS. It does not compile in the developer's local secrets. The local HTTP firmware-upload page is disabled in this USB profile. The existing authenticated, explicitly targeted fleet update path remains available.
 
 ## Performance
@@ -33,5 +34,7 @@ Two 24-second runs on Anderson used the same cards, radar handoffs and full-colo
 | Display with operational Matter stack | 183 | 0 | 34.001 ms | 30.626 ms |
 
 The SHTC3 returned a valid reading. Writes to the real light attributes passed the dim, off, wake and off sequence through the ordinary display loop. The fixture leaves the panel off so the next normal boot can be checked for full brightness. The colour depth of the flight screen remained eight bitplanes throughout both timing runs.
+
+During the pairing repair a temporary Matter controller on the same Wi-Fi network commissioned Anderson through a physically opened pairing window. Both the controller and the display reported completion. The controller then reconnected and read OnOff, CurrentLevel, temperature and humidity while the display held the Paired screen. This covered the on-network handshake. First-time Bluetooth commissioning and Wi-Fi handoff from Home Assistant are separate tests.
 
 Before considering fleet rollout, test commissioning from a phone, sustained slider changes with live traffic, sleep/wake, router outages, power cycles after dim/off, and frame timing with active subscriptions during HTTPS refreshes.
