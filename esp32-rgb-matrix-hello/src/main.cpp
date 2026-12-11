@@ -6,6 +6,7 @@
 #include "radar_sweep.h"
 #include "provisioning_mode.h"
 #include <atomic>
+#include <initializer_list>
 #include <HTTPClient.h>
 #include <Preferences.h>
 #include <nvs.h>
@@ -141,16 +142,20 @@ unsigned long flightPageStartedAt = 0;
 bool networkSetupPortalActive = false;
 // AP/portal and BLE commissioning run in mutually exclusive boot modes.
 bool bootIntoWifiSetupPortal = false;
+bool recoveringOfflineWifi = false;
+bool wifiPortalSaved = false;
 bool bootIntoMatterPairingScreen = false;
 bool hasCommittedWifi = false;
 bool hasCommittedMatter = false;
 bool setupConfirmed = false;
 DisplayMatter::SetupStatus shownSetupStatus = DisplayMatter::SetupStatus::Unavailable;
-RTC_NOINIT_ATTR uint32_t pairingOnce;
+RTC_NOINIT_ATTR uint32_t nextSetupPage;
 RTC_NOINIT_ATTR uint32_t matterStartupMarker;
 constexpr uint32_t kStartingMatter = 0x4d535452;
 bool suppressMatterThisBoot = false;
 constexpr uint32_t kPairingOnce = 0x50445152;
+constexpr uint32_t kWifiSetupOnce = 0x57494649;
+constexpr uint32_t kWifiRecoveryOnce = 0x574f4646;
 bool setupRestartPending = false;
 unsigned long setupRestartAt = 0;
 // Matter's factory test setup code is shared by every board built from the
@@ -3019,10 +3024,30 @@ const char* activeDeviceKey() {
   return persistedDeviceKey;
 }
 
+// Both font sheets use seven-row glyph cells. Preserve their baselines and
+// center the complete title/body stack independently of the QR's dimensions.
+void drawQrCaption(std::initializer_list<const char*> title,
+                   std::initializer_list<const char*> body) {
+  constexpr int glyphHeight = 7, lineGap = 2, sectionGap = 5;
+  const int lines = title.size() + body.size();
+  const int height = lines * glyphHeight + (lines - 2) * lineGap + sectionGap;
+  const int width = matrix.width() / 2;
+  int y = (matrix.height() - height) / 2;
+  for (const char* line : title) {
+    drawMinecraftBoldText(line, (width - boldTextWidth(line)) / 2, y, matrix.color565(255, 255, 255));
+    y += glyphHeight + lineGap;
+  }
+  y += sectionGap - lineGap;
+  for (const char* line : body) {
+    drawCityText(line, (width - cityTextWidth(line)) / 2, y, 0, width, matrix.color565(135, 135, 135));
+    y += glyphHeight + lineGap;
+  }
+}
+
 // This is deliberately a small, open Wi-Fi QR payload: the ESP32's setup AP
 // is only a local captive portal, and joining it is the one action needed to
 // open WiFiManager's network picker.
-void drawNetworkOfflineScreen() {
+void drawWifiQr() {
   constexpr uint8_t kQrVersion = 3;
   uint8_t qrBuffer[qrcode_getBufferSize(kQrVersion)];
   QRCode qr;
@@ -3031,7 +3056,6 @@ void drawNetworkOfflineScreen() {
 
   const uint16_t black = matrix.color565(0, 0, 0);
   const uint16_t white = matrix.color565(255, 255, 255);
-  const uint16_t dimWhite = matrix.color565(135, 135, 135);
   const int16_t left = (matrix.width() / 2) + ((matrix.width() / 2) - qr.size) / 2;
   const int16_t top = (matrix.height() - qr.size) / 2;
   showingNoPlanes = false;
@@ -3041,43 +3065,20 @@ void drawNetworkOfflineScreen() {
       if (qrcode_getModule(&qr, x, y)) matrix.drawPixel(left + x, top + y, white);
     }
   }
-  // Keep text entirely inside the left 64px half. The human-facing title uses
-  // the full variable-width bold faces, while the instruction uses the normal
-  // upper/lowercase body face.
-  drawMinecraftBoldTextCentered("Network", 32, 15, white);
-  drawMinecraftBoldTextCentered("Offline", 32, 25, white);
-  const char* firstInstruction = "Scan to";
-  const char* secondInstruction = "connect";
-  drawCityText(firstInstruction, 32 - cityTextWidth(firstInstruction) / 2, 40, 0, 64, dimWhite);
-  drawCityText(secondInstruction, 32 - cityTextWidth(secondInstruction) / 2, 50, 0, 64, dimWhite);
-}
-
-void drawPairingQrLabels() {
-  const uint16_t white = matrix.color565(255, 255, 255);
-  const uint16_t dimWhite = matrix.color565(135, 135, 135);
-  // "Scan to adjust display" is deliberately broken at word boundaries so
-  // every character keeps the normal proportional Minecraft face inside the
-  // left 64px column.
-  drawMinecraftBoldTextCentered("Configure", 32, 13, white);
-  const char* firstInstruction = "Scan to";
-  const char* secondInstruction = "adjust";
-  const char* thirdInstruction = "display";
-  drawCityText(firstInstruction, 32 - cityTextWidth(firstInstruction) / 2, 34, 0, 64, dimWhite);
-  drawCityText(secondInstruction, 32 - cityTextWidth(secondInstruction) / 2, 42, 0, 64, dimWhite);
-  drawCityText(thirdInstruction, 32 - cityTextWidth(thirdInstruction) / 2, 49, 0, 64, dimWhite);
-  if (kMatterRuntimeEnabled && hasCommittedWifi) {
-    const char* hint = "Hold: Matter";
-    drawCityText(hint, 32 - cityTextWidth(hint) / 2, 57, 0, 64, dimWhite);
+  if (recoveringOfflineWifi) {
+    drawQrCaption({"Network", "Offline"}, {"Scan to", "connect"});
+  } else if (kMatterRuntimeEnabled && !suppressMatterThisBoot) {
+    drawQrCaption({"WiFi Setup"}, {"Press", "button for", "Matter QR"});
+  } else {
+    drawQrCaption({"WiFi Setup"}, {"Scan to", "connect"});
   }
 }
 
-void drawMatterQrLabels() {
-  const uint16_t white = matrix.color565(255, 255, 255);
-  const uint16_t dimWhite = matrix.color565(135, 135, 135);
-  drawMinecraftBoldTextCentered("Matter", 32, 15, white);
-  for (const auto& line : {std::make_pair("Scan to add", 30), std::make_pair("to Home", 38),
-                           std::make_pair("Assistant", 46)}) {
-    drawCityText(line.first, 32 - cityTextWidth(line.first) / 2, line.second, 0, 64, dimWhite);
+void drawPairingQrLabels() {
+  if (kMatterRuntimeEnabled && hasCommittedWifi) {
+    drawQrCaption({"Configure"}, {"Hold button", "to connect", "Matter"});
+  } else {
+    drawQrCaption({"Configure"}, {"Scan to", "adjust", "display"});
   }
 }
 
@@ -3118,7 +3119,7 @@ void drawMatterQr() {
   const uint16_t white = matrix.color565(255, 255, 255);
   showingNoPlanes = false;
   clearMatrixForScene(black);
-  drawMatterQrLabels();
+  drawQrCaption({"Matter", "Setup"}, {"Press", "button for", "WiFi QR"});
   if (!matterOnboardingPayload.startsWith("MT:") || matterOnboardingPayload.length() > 106 ||
       qrcode_initText(&qr, qrBuffer, kQrVersion, ECC_LOW, matterOnboardingPayload.c_str()) != 0) {
     const char* status = matterStarted ? "Use Wi-Fi" : "Press the button";
@@ -3746,7 +3747,7 @@ void requestMatterSetup() {
     if (!prefs.begin("led-plane", false) || !prefs.putBool("matter-pairing", true)) return;
   }
   // An already-paired display opens a fresh window only on a physical request.
-  pairingOnce = kPairingOnce;
+  nextSetupPage = kPairingOnce;
   setupRestartPending = true;
   setupRestartAt = millis();
 }
@@ -3779,7 +3780,7 @@ bool finishPendingReset() {
   for (const char* key : {"ssid", "pass", "matter-pairing", "matter-enrolled", "wifi-setup-mode", "display-name"}) {
     if (prefs.isKey(key) && !prefs.remove(key)) return false;
   }
-  pairingOnce = 0;
+  nextSetupPage = 0;
   return prefs.putUInt("reset-name", resetId) && prefs.remove("reset-work");
 }
 
@@ -3793,7 +3794,7 @@ void restoreAfterResetWarning() {
       shownSetupStatus = DisplayMatter::SetupStatus::Unavailable; // repaint on next status poll
     }
   } else if (bootIntoWifiSetupPortal) {
-    drawNetworkOfflineScreen();
+    drawWifiQr();
   } else if (showingPairingQr) {
     pairingQrLoadingPainted = false;
     fetchAndDrawPairingQr();
@@ -3898,6 +3899,7 @@ void handleButtonRelease() {
     }
     if (!leaveMatterSetup()) return;
     if (hasCommittedWifi || setupConfirmed) {
+      if (!setupConfirmed && !bootButton.pairingGesture()) nextSetupPage = kWifiSetupOnce;
       setupRestartPending = true;
       setupRestartAt = millis();
       return;
@@ -3905,6 +3907,11 @@ void handleButtonRelease() {
   }
   if (bootIntoMatterPairingScreen || bootIntoWifiSetupPortal) {
     if (!kMatterRuntimeEnabled) return;
+    if (bootIntoWifiSetupPortal && hasCommittedWifi) {
+      if (!bootButton.pairingGesture()) requestMatterSetup();
+      else { setupRestartAt = millis(); setupRestartPending = true; }
+      return;
+    }
     Preferences preferences;
     if (!preferences.begin("led-plane", false)) return;
     const bool saved = preferences.putBool("wifi-setup-mode", !bootIntoWifiSetupPortal) != 0;
@@ -3962,12 +3969,15 @@ void loadDisplayPreferences() {
   hasCommittedWifi = hasCommittedMatter || preferences.getString("ssid", "").length() > 0;
   const auto mode = provisioning::bootMode(kMatterRuntimeEnabled, hasCommittedWifi, hasCommittedMatter,
                                            preferences.getBool("wifi-setup-mode", false));
-  bootIntoWifiSetupPortal = mode == provisioning::Mode::Wifi;
+  const uint32_t requestedPage = esp_reset_reason() == ESP_RST_SW ? nextSetupPage : 0;
+  recoveringOfflineWifi = hasCommittedWifi && requestedPage == kWifiRecoveryOnce;
+  bootIntoWifiSetupPortal = mode == provisioning::Mode::Wifi || recoveringOfflineWifi ||
+                            requestedPage == kWifiSetupOnce;
   bootIntoMatterPairingScreen = mode == provisioning::Mode::Matter ||
-      (kMatterRuntimeEnabled && hasCommittedWifi &&
+      (!bootIntoWifiSetupPortal && kMatterRuntimeEnabled && hasCommittedWifi &&
        ((!hasCommittedMatter && preferences.getBool("matter-pairing", false)) ||
-        (esp_reset_reason() == ESP_RST_SW && pairingOnce == kPairingOnce)));
-  pairingOnce = 0;
+        requestedPage == kPairingOnce));
+  nextSetupPage = 0;
   pendingNameReset = preferences.getUInt("reset-name", 0);
   const String savedName = preferences.getString("display-name", kDefaultDisplayName);
   strlcpy(bootDisplayName, savedName.c_str(), sizeof(bootDisplayName));
@@ -4162,7 +4172,7 @@ void synchronizeClock() {
 
 void networkSetupPortalStarted(WiFiManager*) {
   networkSetupPortalActive = true;
-  drawNetworkOfflineScreen();
+  drawWifiQr();
   Serial.printf("Wi-Fi setup portal: %s\n", setupAccessPoint);
 }
 
@@ -4178,21 +4188,36 @@ void startManualNetworkSetupPortal() {
   manualSetupWifiManager.setCustomHeadElement(kPortalHead);
   manualSetupWifiManager.setCustomMenuHTML(kPortalMenu);
   manualSetupWifiManager.setMenu(kPortalMenuItems, 1);
+  manualSetupWifiManager.setSaveConfigCallback([] { wifiPortalSaved = true; });
   manualSetupWifiManager.setAPCallback(networkSetupPortalStarted);
   networkSetupPortalActive = true;
   manualSetupWifiManager.startConfigPortal(setupAccessPoint);
-  drawNetworkOfflineScreen();
+}
+
+void connectSavedWifi() {
+  WiFi.mode(recoveringOfflineWifi ? WIFI_AP_STA : WIFI_STA);
+  WiFi.setSleep(false);
+  WiFi.setHostname(kDeviceHostname);
+  WiFi.setAutoReconnect(true);
+  Preferences prefs;
+  prefs.begin("led-plane", true);
+  const String ssid = prefs.getString("ssid", "");
+  const String pass = prefs.getString("pass", "");
+  prefs.end();
+  if (!ssid.isEmpty()) WiFi.begin(ssid.c_str(), pass.c_str());
+  else WiFi.begin();
 }
 
 void startNetworkForBootPage() {
   if (bootIntoWifiSetupPortal) {
     activePage = DisplayPage::NetworkSetupQr;
     startManualNetworkSetupPortal();
+    if (recoveringOfflineWifi) connectSavedWifi();
     return;
   }
   if (bootIntoMatterPairingScreen) {
     activePage = DisplayPage::MatterQr;
-    drawMatterStatus("Matter", "Opening setup", "");
+    drawMatterStatus("Matter Setup", "Opening setup", "");
     if (startMatter(true)) {
       DisplayMatter::openSetupWindow();
     } else {
@@ -4217,17 +4242,7 @@ void startNetworkForBootPage() {
   }
   // A portal-only display has no fabric to service. It keeps its normal
   // flight renderer and never pays the RAM cost of BLE or the Matter stack.
-  WiFi.mode(WIFI_STA);
-  WiFi.setSleep(false);
-  WiFi.setHostname(kDeviceHostname);
-  WiFi.setAutoReconnect(true);
-  Preferences prefs;
-  prefs.begin("led-plane", true);
-  const String ssid = prefs.getString("ssid", "");
-  const String pass = prefs.getString("pass", "");
-  prefs.end();
-  if (!ssid.isEmpty()) WiFi.begin(ssid.c_str(), pass.c_str());
-  else WiFi.begin();
+  connectSavedWifi();
 }
 
 std::atomic<bool> clockWorkerRunning{false};
@@ -4272,6 +4287,9 @@ void monitorWifiConnectivity() {
       shownSetupStatus = status;
       return;
     }
+    // Manual setup should keep showing its QR even if the old router is
+    // reachable. Recovery can exit as soon as the saved network returns.
+    if (!recoveringOfflineWifi && !wifiPortalSaved) return;
     if (WiFi.status() != WL_CONNECTED || !saveWifiCredentials()) return;
     Preferences prefs;
     if (!prefs.begin("led-plane", false)) return;
@@ -4282,9 +4300,19 @@ void monitorWifiConnectivity() {
     return;
   }
 
+  static uint32_t lastOnline = flightPageStartedAt;
   static bool wasOnline = false;
   static uint32_t nextClockAttempt = 0;
   const bool online = networkIsAvailable();
+  if (online) lastOnline = now;
+  if (!online && hasCommittedWifi && matterDisplayEnabled && !firmwareUpdateInProgress &&
+      !setupRestartPending && now - lastOnline >= 60000 && !bootButton.pressed()) {
+    // Enter the portal on its own boot, separate from the Matter radio stack.
+    nextSetupPage = kWifiRecoveryOnce;
+    setupRestartAt = now;
+    setupRestartPending = true;
+    return;
+  }
   if (online && !wasOnline) {
     requestDeviceConfigRefresh();
     nextFlightPollMillis = now;
